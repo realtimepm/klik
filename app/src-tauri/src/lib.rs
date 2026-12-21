@@ -35,6 +35,70 @@ const FEEDBACK_URL: &str = "https://github.com/HenningKristensenDK/klik/issues/n
 #[derive(Default)]
 struct Shot(Mutex<Option<(u32, u32, Vec<u8>)>>);
 
+/// What the clipboard held when the hotkey was pressed, before Klik put the new
+/// screenshot there: `Ctrl+V` in the editor pastes it on top (1.3). None when
+/// it held no image.
+#[derive(Default)]
+struct Paste(Mutex<Option<(u32, u32, Vec<u8>)>>);
+
+/// Windows' clipboard sequence number right after Klik's own last write, so a
+/// paste can tell whether something else was copied since. 0 = none yet.
+static KLIK_CLIP_SEQ: AtomicU32 = AtomicU32::new(0);
+
+#[cfg(windows)]
+fn clip_seq() -> u32 {
+    unsafe { windows::Win32::System::DataExchange::GetClipboardSequenceNumber() }
+}
+#[cfg(not(windows))]
+fn clip_seq() -> u32 {
+    0
+}
+
+/// The image on the clipboard now, if any.
+fn clipboard_image() -> Option<(u32, u32, Vec<u8>)> {
+    let img = arboard::Clipboard::new().ok()?.get_image().ok()?;
+    Some((img.width as u32, img.height as u32, img.bytes.into_owned()))
+}
+
+/// Which image `Ctrl+V` pastes: what was copied after Klik's own last write if
+/// something was, otherwise what the clipboard held before this screenshot.
+fn paste_source(klik_wrote: bool, changed_since: bool) -> PasteFrom {
+    if klik_wrote && !changed_since {
+        PasteFrom::BeforeCapture
+    } else {
+        PasteFrom::ClipboardNow
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum PasteFrom {
+    BeforeCapture,
+    ClipboardNow,
+}
+
+/// The image `Ctrl+V` puts on top of the screenshot (same format as `get_shot`).
+#[tauri::command(async)]
+fn get_paste(paste: tauri::State<'_, Paste>) -> Result<Response, String> {
+    let seq = KLIK_CLIP_SEQ.load(Ordering::SeqCst);
+    let from = paste_source(seq != 0, clip_seq() != seq);
+    let img = match from {
+        PasteFrom::BeforeCapture => paste.0.lock().unwrap().clone(),
+        PasteFrom::ClipboardNow => clipboard_image(),
+    };
+    let (w, h, px) = img.ok_or("no image to paste")?;
+    Ok(Response::new(shot_bytes(w, h, &px)))
+}
+
+/// Whether `Ctrl+V` has an image to paste, so the editor can say so.
+#[tauri::command(async)]
+fn paste_available(paste: tauri::State<'_, Paste>) -> bool {
+    let seq = KLIK_CLIP_SEQ.load(Ordering::SeqCst);
+    match paste_source(seq != 0, clip_seq() != seq) {
+        PasteFrom::BeforeCapture => paste.0.lock().unwrap().is_some(),
+        PasteFrom::ClipboardNow => clipboard_image().is_some(),
+    }
+}
+
 /// The screen behind a screenshot reopened in tall mode (larger than the
 /// screen), so the editor shows it under the navy dim instead of solid Ink.
 #[derive(Default)]
@@ -138,6 +202,14 @@ fn capture(app: &AppHandle) -> Result<(), String> {
     let (x, y) = (mon.x().map_err(err)?, mon.y().map_err(err)?);
 
     *app.state::<Shot>().0.lock().unwrap() = Some((w, h, img.into_raw()));
+    // Keep what the clipboard holds now: the new screenshot replaces it once
+    // an area is framed, and Ctrl+V in the editor should paste the old one.
+    // Read off this thread so the screen freezes without delay.
+    KLIK_CLIP_SEQ.store(0, Ordering::SeqCst);
+    let handle = app.clone();
+    std::thread::spawn(move || {
+        *handle.state::<Paste>().0.lock().unwrap() = clipboard_image();
+    });
     app.state::<CurrentFile>().0.lock().unwrap().take();
     app.state::<Editing>().0.lock().unwrap().take();
 
@@ -242,6 +314,10 @@ fn edit_capture(app: AppHandle, name: String) -> Result<(), String> {
     };
 
     *app.state::<Shot>().0.lock().unwrap() = Some(shot);
+    // As on a capture: Ctrl+V pastes what the clipboard holds now, also after
+    // the first change has put this screenshot on the clipboard.
+    KLIK_CLIP_SEQ.store(0, Ordering::SeqCst);
+    *app.state::<Paste>().0.lock().unwrap() = clipboard_image();
     *app.state::<CurrentFile>().0.lock().unwrap() = Some(path.clone());
     *app.state::<Editing>().0.lock().unwrap() = Some((path, bytes));
 
@@ -649,6 +725,7 @@ fn save_copy(app: AppHandle, request: Request<'_>) -> Result<String, String> {
         bytes: std::borrow::Cow::Borrowed(px),
     })
     .map_err(err)?;
+    KLIK_CLIP_SEQ.store(clip_seq(), Ordering::SeqCst);
 
     let path = match current.as_ref() {
         Some(p) => p.clone(),
@@ -1165,6 +1242,18 @@ mod studio_tests {
     use super::*;
 
     #[test]
+    fn paste_takes_the_image_from_before_the_screenshot() {
+        // Klik framed the area and copied it; nothing copied since: the image
+        // that was on the clipboard before the hotkey.
+        assert_eq!(paste_source(true, false), PasteFrom::BeforeCapture);
+        // Something else was copied after Klik's copy: that.
+        assert_eq!(paste_source(true, true), PasteFrom::ClipboardNow);
+        // Klik has not copied anything yet (a reopened screenshot): the clipboard.
+        assert_eq!(paste_source(false, true), PasteFrom::ClipboardNow);
+        assert_eq!(paste_source(false, false), PasteFrom::ClipboardNow);
+    }
+
+    #[test]
     fn launch_args_pick_shot_studio_or_quiet() {
         // A click on the Klik icon: the gallery (1.2.2).
         assert_eq!(launch_kind(&["klik.exe"]), Launch::Studio);
@@ -1383,6 +1472,7 @@ pub fn run() {
         )
         .manage(Shot::default())
         .manage(Behind::default())
+        .manage(Paste::default())
         .manage(Hotkey::default())
         .manage(CurrentFile::default())
         .manage(Editing::default())
@@ -1390,6 +1480,8 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_shot,
             get_behind,
+            get_paste,
+            paste_available,
             show_overlay,
             save_copy,
             close,

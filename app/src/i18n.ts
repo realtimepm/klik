@@ -3,6 +3,11 @@
 const en = {
   highlight: "Highlighter",
   arrow: "Numbered arrow",
+  plainArrow: "Arrow",
+  pasteHint: "Ctrl+V pastes an image",
+  cropImage: "Double-click to crop",
+  cropImageDone: "Drag the edges · Enter = done",
+  resizeImage: "Drag to make the image larger or smaller",
   callout: "Arrow with comment",
   textBox: "Text box",
   writeText: "Text",
@@ -147,6 +152,11 @@ const en = {
 const da: typeof en = {
   highlight: "Marker",
   arrow: "Pil med nummer",
+  plainArrow: "Pil",
+  pasteHint: "Ctrl+V indsætter et billede",
+  cropImage: "Dobbeltklik for at beskære",
+  cropImageDone: "Træk i kanterne · Enter = færdig",
+  resizeImage: "Træk for at gøre billedet større eller mindre",
   callout: "Pil med kommentar",
   textBox: "Tekstboks",
   writeText: "Tekst",

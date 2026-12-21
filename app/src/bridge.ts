@@ -38,6 +38,52 @@ export async function loadBehind(): Promise<Shot | null> {
     .catch(() => null);
 }
 
+/**
+ * The image Ctrl+V puts on top of the screenshot (1.3): what the clipboard
+ * held before this screenshot, or what was copied since. Null when there is
+ * none.
+ */
+export async function getPaste(): Promise<Shot | null> {
+  if (!inTauri) return demoPaste();
+  return invoke<ArrayBuffer>("get_paste")
+    .then(parseShot)
+    .catch(() => null);
+}
+
+/** Whether Ctrl+V has an image to paste, so the editor can say so. */
+export const pasteAvailable = (): Promise<boolean> =>
+  inTauri ? invoke<boolean>("paste_available").catch(() => false) : Promise.resolve(true);
+
+/** A small sample screenshot for the browser demo's Ctrl+V. */
+async function demoPaste(): Promise<Shot> {
+  const dpr = window.devicePixelRatio || 1;
+  const w = Math.round(420 * dpr);
+  const h = Math.round(260 * dpr);
+  const c = new OffscreenCanvas(w, h);
+  const g = c.getContext("2d")!;
+  g.scale(dpr, dpr);
+  g.fillStyle = "#FFFFFF";
+  g.fillRect(0, 0, 420, 260);
+  g.fillStyle = "#0D08D2";
+  g.fillRect(0, 0, 420, 44);
+  g.fillStyle = "#FFFFFF";
+  g.font = "600 16px Inter, sans-serif";
+  g.fillText("Approval flow (sample)", 16, 28);
+  ["Submit", "Review", "Approve"].forEach((label, i) => {
+    g.fillStyle = ["#E63946", "#FFCC00", "#28A745"][i];
+    g.fillRect(24 + i * 132, 90, 110, 56);
+    g.fillStyle = i === 1 ? "#15162B" : "#FFFFFF";
+    g.font = "600 15px Inter, sans-serif";
+    g.fillText(label, 44 + i * 132, 124);
+  });
+  g.fillStyle = "#15162B";
+  g.font = "14px Inter, sans-serif";
+  g.fillText("Step 2 of 3: waiting for review", 24, 196);
+  g.fillStyle = "#C0392B";
+  g.fillRect(0, 236, 420, 24);
+  return { bitmap: c.transferToImageBitmap(), w, h };
+}
+
 // ---------- Long screenshot ----------
 // The wheel on a selected area: the core passes each step to the window
 // below, grabs the area and stitches the grabs. In a plain browser a demo

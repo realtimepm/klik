@@ -2,6 +2,12 @@
 
 Klik grows one feature at a time, each as a new version. Ideas and votes: [issues](https://github.com/HenningKristensenDK/klik/issues).
 
+## 1.3: screenshot in a screenshot, a small whiteboard
+- `Ctrl+V` in the editor puts an image on top of your screenshot: what you copied before the screenshot, or since. Move it, resize it by its corner, double-click to crop it, add arrows and marks on top. Several images, newest on top. Henning 2026.12.21: "I use it a bit like a whiteboard, to tell a story."
+- An arrow without a number (`I`).
+- The numbered circles lose their white outline; the number is dark on gold.
+- Next (1.3.1): drag an image in from the gallery, Explorer or another program.
+
 ## 1.2: the gallery one click away
 - 1.2.2: a click on the Klik icon (taskbar, Start menu) opens the gallery with all your screenshots; `Ctrl+Alt+S`, "New screenshot" and the tray icon take screenshots.
 - 1.2.1: the hotkey is `Ctrl+Alt+S`, all under the left hand (`Ctrl+Alt+K` is now the first fallback). Long screenshot fixes from Henning's test: a browser page no longer comes out as the same content again and again; the toolbar stays while you scroll and sits under the long image; your screen shows behind the long image under light navy, not dark Ink; the hint in the frame is one line, "Scroll for more". `Klik.msix` for the Microsoft Store is built with every release. Right-click on the taskbar icon shows only Windows' own items; the gallery is `G` in the editor.

@@ -11,6 +11,8 @@ const P: Record<string, React.ReactNode> = {
       <path d="M9.5 14.5L19 5M12.5 5H19v6.5" />
     </>
   ),
+  // Arrow without a number (1.3).
+  plainArrow: <path d="M5 19L19 5M12.5 5H19v6.5" />,
   callout: (
     <>
       <rect x="2.5" y="3.5" width="13" height="9" rx="2" />
