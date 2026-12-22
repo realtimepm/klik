@@ -7,7 +7,11 @@ Klik grows one feature at a time, each as a new version. Ideas and votes: [issue
 - An arrow without a number (`I`).
 - Move only the tip of a numbered arrow or a comment: pick it and drag the small round handle on the tip; the number or the text stays where it is.
 - The numbered circles lose their white outline; the number is dark on gold.
-- Next (1.3.1): drag an image in from the gallery, Explorer or another program.
+- 1.3.1, from Henning's Windows test of 1.3.0 (2026.12.22):
+  - Crop a pasted image at once: pick it and drag a handle on its edge. Before, the handles were hidden behind a double-click.
+  - More room (`W`): a white sheet grows around the screenshot and the view zooms out so all of it shows. Drag the frame's handles for the exact size; hold one at the edge of the screen and it keeps growing.
+  - Your screenshots beside the open editor (`G`): drag one onto the image, or click it.
+- Next: drag an image in from Explorer or another program.
 
 ## 1.2: the gallery one click away
 - 1.2.2: a click on the Klik icon (taskbar, Start menu) opens the gallery with all your screenshots; `Ctrl+Alt+S`, "New screenshot" and the tray icon take screenshots.

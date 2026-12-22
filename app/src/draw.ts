@@ -13,9 +13,11 @@ export type Shape =
   /**
    * A pasted image (1.3, Ctrl+V): `crop` of `src` (source pixels) drawn in the
    * box at `a`, `w` x `h`. A thin ink edge sets it apart from the screenshot.
-   * `color` is unused; it is there so every marking has one.
+   * `color` is unused; it is there so every marking has one. `base`: the
+   * screenshot itself on a whiteboard (1.3.1): no edge, and never picked, so
+   * the tools draw on it as they do without a whiteboard.
    */
-  | { kind: "image"; color: string; a: Pt; w: number; h: number; src: ImageBitmap; crop: Rect }
+  | { kind: "image"; color: string; a: Pt; w: number; h: number; src: ImageBitmap; crop: Rect; base?: boolean }
   /** A comment box at `a`, with an arrow to `b` if `b` is away from the box. */
   | { kind: "callout"; color: string; a: Pt; b: Pt; text: string }
   /** A text box with its top-left corner at `a`; `size` is the font size in image pixels. */
@@ -279,6 +281,7 @@ export function drawShape(ctx: CanvasRenderingContext2D, sh: Shape, s: number, e
       break;
     case "image":
       ctx.drawImage(sh.src, sh.crop.x, sh.crop.y, sh.crop.w, sh.crop.h, sh.a.x, sh.a.y, sh.w, sh.h);
+      if (sh.base) break;
       ctx.strokeStyle = "#15162b"; // ink
       ctx.lineWidth = 1.5 * s;
       ctx.strokeRect(sh.a.x, sh.a.y, sh.w, sh.h);
@@ -296,7 +299,7 @@ export function drawShape(ctx: CanvasRenderingContext2D, sh: Shape, s: number, e
 /** Navy over the screen: light while you pick the area, so you see what to
  *  frame; darker around a framed area, so the eye stays on it and the rest
  *  still reads. */
-export const DIM = { picking: 0.3, framed: 0.5 };
+export const DIM = { picking: 0.3, framed: 0.5, board: 0.8 };
 
 // ---------- Moving and deleting markings ----------
 
@@ -337,6 +340,7 @@ export function hitShape(shapes: Shape[], p: Pt, s: number): number {
     const sh = shapes[i];
     const r = reach(sh, s);
     if (sh.kind === "image") {
+      if (sh.base) continue;
       if (inside({ x: sh.a.x - r, y: sh.a.y - r, w: sh.w + 2 * r, h: sh.h + 2 * r }, p)) return i;
       continue;
     }
@@ -510,16 +514,70 @@ export function render(
   ctx.restore();
 }
 
+/** Where a whiteboard sits on the canvas: canvas pixels per image pixel, and the image's 0,0. */
+export type View = { z: number; x: number; y: number };
+
+/**
+ * A whiteboard (1.3.1): the frame is a white sheet, larger than the screenshot
+ * on it, shown smaller so all of it fits. `s` is the marking scale, which
+ * stays as it was before zooming out, so markings keep their size in the image.
+ */
+export function renderBoard(
+  ctx: CanvasRenderingContext2D,
+  /** The screen behind, or null for solid Ink. */
+  behind: CanvasImageSource | null,
+  sel: Rect,
+  shapes: Shape[],
+  s: number,
+  view: View,
+  editing: number | null,
+  picked: number | null,
+  placeholder: string,
+) {
+  const { width: W, height: H } = ctx.canvas;
+  ctx.fillStyle = "#15162b"; // ink
+  ctx.fillRect(0, 0, W, H);
+  if (behind) ctx.drawImage(behind, 0, 0, W, H);
+  ctx.fillStyle = `rgba(7, 4, 116, ${DIM.board})`; // RTPM Navy #070474
+  ctx.fillRect(0, 0, W, H);
+
+  ctx.save();
+  ctx.setTransform(view.z, 0, 0, view.z, view.x, view.y);
+  ctx.imageSmoothingQuality = "high";
+  ctx.beginPath();
+  ctx.rect(sel.x, sel.y, sel.w, sel.h);
+  ctx.clip();
+  ctx.fillStyle = "#ffffff";
+  ctx.fillRect(sel.x, sel.y, sel.w, sel.h);
+  shapes.forEach((sh, i) => drawShape(ctx, sh, s, i === editing, placeholder));
+  if (picked !== null && shapes[picked]) {
+    const f = shapeFrame(shapes[picked], s);
+    const px = s / view.z; // image pixels per CSS pixel, so the frame stays thin when zoomed out
+    ctx.strokeStyle = "#0d08d2"; // Primary Indigo: the active state
+    ctx.lineWidth = 1.5 * px;
+    ctx.setLineDash([5 * px, 4 * px]);
+    ctx.beginPath();
+    ctx.roundRect(f.x, f.y, f.w, f.h, 6 * px);
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
 /** The selection with annotations as raw RGBA, prefixed by width and height
  *  (u32 little-endian). Much faster than PNG encoding in the browser; the core
  *  puts it on the clipboard at once and writes the PNG file itself. */
-export function exportRgba(img: CanvasImageSource, sel: Rect, shapes: Shape[], s: number): Uint8Array {
+export function exportRgba(img: CanvasImageSource | null, sel: Rect, shapes: Shape[], s: number): Uint8Array {
   const w = Math.max(1, Math.round(sel.w));
   const h = Math.max(1, Math.round(sel.h));
   const c = new OffscreenCanvas(w, h);
   const ctx = c.getContext("2d", { willReadFrequently: true })!;
+  if (!img) {
+    // A whiteboard: the screenshot is one of the shapes, on white.
+    ctx.fillStyle = "#ffffff";
+    ctx.fillRect(0, 0, w, h);
+  }
   ctx.translate(-Math.round(sel.x), -Math.round(sel.y));
-  ctx.drawImage(img, 0, 0);
+  if (img) ctx.drawImage(img, 0, 0);
   for (const sh of shapes) drawShape(ctx as unknown as CanvasRenderingContext2D, sh, s);
   const px = ctx.getImageData(0, 0, w, h).data;
   const out = new Uint8Array(8 + px.length);

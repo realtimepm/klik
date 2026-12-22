@@ -22,6 +22,14 @@ export async function loadShot(): Promise<Shot> {
       const c = demoLongPage();
       return { bitmap: c.transferToImageBitmap(), w: DEMO_LONG.w, h: DEMO_LONG.h };
     }
+    if (demoEdit() === "board") {
+      const c = new OffscreenCanvas(DEMO_BOARD.w, DEMO_BOARD.h);
+      const g = c.getContext("2d")!;
+      g.fillStyle = "#FFFFFF";
+      g.fillRect(0, 0, c.width, c.height);
+      g.drawImage((await demoShot()).bitmap, 300, 300);
+      return { bitmap: c.transferToImageBitmap(), ...DEMO_BOARD };
+    }
     return demoShot();
   }
   return parseShot(await invoke<ArrayBuffer>("get_shot"));
@@ -205,11 +213,15 @@ export type Preselect = [number, number, number, number] | [number, number, numb
 /** The long screenshot from the 1.0 bug report, for the browser demo. */
 export const DEMO_LONG = { name: "Klik demo long.png", w: 1114, h: 12441 };
 
-/** `?edit` reopens the demo desktop; `?edit=long` reopens the long demo screenshot. */
-function demoEdit(): "" | "plain" | "long" {
+/** A saved whiteboard, larger than the screen, for the browser demo. */
+const DEMO_BOARD = { w: 3400, h: 1900 };
+
+/** `?edit` reopens the demo desktop, `?edit=long` the long demo screenshot, `?edit=board` a saved whiteboard. */
+function demoEdit(): "" | "plain" | "long" | "board" {
   const q = new URLSearchParams(location.search);
   if (!q.has("edit")) return "";
-  return q.get("edit") === "long" ? "long" : "plain";
+  const v = q.get("edit");
+  return v === "long" || v === "board" ? v : "plain";
 }
 
 /**
@@ -220,7 +232,7 @@ function demoEdit(): "" | "plain" | "long" {
 export function onCaptured(cb: (sel: Preselect) => void): () => void {
   if (!inTauri) {
     const e = demoEdit();
-    cb(e === "long" ? [0, 0, DEMO_LONG.w, DEMO_LONG.h, 1] : e === "plain" ? [160, 120, 480, 300] : null);
+    cb(e === "board" ? [0, 0, DEMO_BOARD.w, DEMO_BOARD.h, 1] : e === "long" ? [0, 0, DEMO_LONG.w, DEMO_LONG.h, 1] : e === "plain" ? [160, 120, 480, 300] : null);
     return () => {};
   }
   let off = () => {};

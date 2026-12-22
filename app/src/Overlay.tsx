@@ -20,11 +20,12 @@ import {
   showOverlay,
   type Shot,
 } from "./bridge";
-import { CALLOUT, DIM, TEXT, TEXT_FONT, calloutLayout, cropImage, hitShape, moveShape, renumber, resizeImage, resizeText, shapeFrame, textInk, textLayout, exportRgba, normRect, render, type Edge, type Pt, type Rect, type Shape, type Tool } from "./draw";
+import { CALLOUT, DIM, TEXT, TEXT_FONT, calloutLayout, cropImage, hitShape, moveShape, renumber, resizeImage, resizeText, shapeFrame, textInk, textLayout, exportRgba, normRect, render, renderBoard, type Edge, type Pt, type Rect, type Shape, type Tool } from "./draw";
 import { Icon } from "./icons";
 import { t } from "./i18n";
 import { VERSION } from "./version";
 import { STUDIO } from "./flags";
+import { GalleryPanel, PANEL_W } from "./GalleryPanel";
 
 /** `long`: the wheel is making a long screenshot of the selected area. */
 type Mode = "idle" | "select" | "edit" | "long";
@@ -44,8 +45,28 @@ const DEFAULT_COLORS: Record<Tool, string> = {
 /** How long Done reads "Copied" after a save, ms. */
 const FLASH_MS = 1400;
 /** One Undo step: the markings and the frame, so a crop can be undone too. */
-type Past = { shapes: Shape[]; sel: Rect | null };
-const remember = (s: { past: Past[]; shapes: Shape[]; sel: Rect | null }) => s.past.push({ shapes: s.shapes, sel: s.sel });
+type Past = { shapes: Shape[]; sel: Rect | null; board: Board | null };
+const remember = (s: { past: Past[]; shapes: Shape[]; sel: Rect | null; board: Board | null }) =>
+  s.past.push({ shapes: s.shapes, sel: s.sel, board: s.board });
+
+/**
+ * A whiteboard (1.3.1): the frame is larger than the screenshot and is shown
+ * zoomed out. `v` image pixels per CSS pixel now, `ds` the same before zooming
+ * out (markings are drawn at that scale), `X`, `Y` where the image's 0,0 sits
+ * in the window, CSS pixels.
+ */
+type Board = { ds: number; v: number; X: number; Y: number };
+/** Room each press of W adds on every side, as a share of the frame. */
+const BOARD_STEP = 0.2;
+/** The largest whiteboard: every change copies and saves all of it. */
+const BOARD_MAX = { side: 12000, area: 40e6 };
+/** This close to the window's edge, a dragged whiteboard edge keeps growing. CSS pixels. */
+const GROW_ZONE = 14;
+/** `next`, unless it is over the limit and larger than `prev`. */
+const capBoard = (next: Rect, prev: Rect): Rect => {
+  const over = Math.max(next.w, next.h) > BOARD_MAX.side || next.w * next.h > BOARD_MAX.area;
+  return over && next.w * next.h > prev.w * prev.h ? prev : next;
+};
 
 /** Crop handles on the frame: corners and middles of each edge. */
 const HANDLES = ["nw", "n", "ne", "e", "se", "s", "sw", "w"] as const;
@@ -60,6 +81,11 @@ const moved = (d: Shape, tol: number): boolean => {
   if ("b" in d) return Math.hypot(d.b.x - d.a.x, d.b.y - d.a.y) > tol;
   return false;
 };
+
+/** The screenshot as the bottom layer of a whiteboard, where it was framed. */
+const baseShape = (src: ImageBitmap, sel: Rect): Shape => ({ kind: "image", base: true, color: "#15162b", a: { x: sel.x, y: sel.y }, w: sel.w, h: sel.h, src, crop: sel });
+/** Half the toolbar's width plus a margin: it never runs off the screen. CSS pixels. */
+const BAR_HALF = 384;
 
 const TOOLS: { id: Tool; key: string; label: string }[] = [
   { id: "highlight", key: "M", label: t.highlight },
@@ -107,7 +133,7 @@ export function Overlay() {
     /** A reopened screenshot: crops stay inside the saved image. */
     bounds: null as Rect | null,
     /** A crop handle being dragged. */
-    crop: null as { h: Handle; from: Pt; orig: Rect; moved: boolean } | null,
+    crop: null as { h: Handle; from: Pt; orig: Rect; moved: boolean; at: Pt } | null,
     /** The corner of a picked text box being dragged to resize it. */
     resize: null as { i: number; from: Pt; orig: Shape; moved: boolean } | null,
     /** Ctrl+V has an image to paste: the frame says so. */
@@ -120,10 +146,18 @@ export function Overlay() {
     imgCrop: null as number | null,
     /** An edge of that image being dragged. */
     icrop: null as { h: Edge; from: Pt; orig: Shape; moved: boolean } | null,
+    board: null as Board | null,
+    /** A saved screenshot larger than the screen, reopened zoomed out as a whiteboard. */
+    whole: false,
+    /** Your screenshots are open beside the image. */
+    panel: false,
+    /** The file name this capture is saved as, once known. */
+    file: "",
     /** Done reads "Copied" until this time, so people see it is already on the clipboard. */
     flashUntil: 0,
   });
   const flashTimer = useRef<number | undefined>(undefined);
+  const growTimer = useRef<number | undefined>(undefined);
   /** The area as it is now, while a long screenshot runs. */
   const live = useRef<ImageBitmap | null>(null);
   /**
@@ -149,8 +183,29 @@ export function Overlay() {
   const k = () => {
     const c = canvasRef.current;
     if (!c || !shot.current) return 1;
+    if (st.current.board) return st.current.board.v;
     if (st.current.tall) return window.devicePixelRatio || 1;
     return shot.current.w / c.getBoundingClientRect().width;
+  };
+
+  /** The scale markings are drawn at: as `k`, but unchanged when a whiteboard zooms out. */
+  const ds = () => st.current.board?.ds ?? k();
+
+  /** Shows all of the whiteboard: zoomed out as needed, never in, clear of the toolbar and panel. */
+  const fitBoard = () => {
+    const s = st.current;
+    if (!s.board || !s.sel) return;
+    const l = 72;
+    const top = 56;
+    const aw = Math.max(200, window.innerWidth - 2 * l - (s.panel ? PANEL_W : 0));
+    const ah = Math.max(150, window.innerHeight - top - 100);
+    const v = Math.max(s.board.ds, s.sel.w / aw, s.sel.h / ah);
+    s.board = {
+      ds: s.board.ds,
+      v,
+      X: l + (aw - s.sel.w / v) / 2 - s.sel.x / v,
+      Y: top + (ah - s.sel.h / v) / 2 - s.sel.y / v,
+    };
   };
 
   const paint = useCallback(() => {
@@ -160,6 +215,20 @@ export function Overlay() {
       const s = st.current;
       if (!c || !shot.current) return;
       const shapes = s.draft ? [...s.shapes, s.draft] : s.shapes;
+      // A whiteboard is drawn at the window's size, everything else at the image's.
+      const dpr = window.devicePixelRatio || 1;
+      const W = s.board ? Math.round(window.innerWidth * dpr) : shot.current.w;
+      const H = s.board ? Math.round(window.innerHeight * dpr) : shot.current.h;
+      if (c.width !== W || c.height !== H) {
+        c.width = W;
+        c.height = H;
+      }
+      if (s.board && s.sel) {
+        const b = s.board;
+        const back = behind.current ?? (s.whole ? null : shot.current.bitmap);
+        renderBoard(c.getContext("2d")!, back, s.sel, shapes, b.ds, { z: dpr / b.v, x: b.X * dpr, y: b.Y * dpr }, s.editing, s.picked, t.writeText);
+        return;
+      }
       render(c.getContext("2d")!, shot.current.bitmap, s.sel, shapes, k(), s.editing, s.mode === "long" ? live.current : null, s.mode === "select" ? DIM.picking : DIM.framed, s.picked, t.writeText);
     });
   }, []);
@@ -193,15 +262,24 @@ export function Overlay() {
         // A screenshot reopened from the gallery arrives already selected, ready
         // to mark. One larger than the screen opens as is, in tall mode.
         const sel = pre ? { x: pre[0], y: pre[1], w: pre[2], h: pre[3] } : null;
-        const tall = pre?.[4] === 1;
+        const large = pre?.[4] === 1;
+        // Larger than the screen: a long screenshot scrolls, as after it was
+        // taken; anything broader (a saved whiteboard) opens zoomed out.
+        const whole = large && next.h < 1.5 * next.w;
+        const tall = large && !whole;
+        window.clearInterval(growTimer.current);
         live.current?.close();
         live.current = null;
         behind.current?.close();
-        behind.current = tall ? ((await loadBehind())?.bitmap ?? null) : null;
+        behind.current = large ? ((await loadBehind())?.bitmap ?? null) : null;
         Object.assign(st.current, {
           mode: sel ? "edit" : "select",
           sel,
-          shapes: [],
+          shapes: whole ? [baseShape(next.bitmap, sel!)] : [],
+          board: whole ? { ds: window.devicePixelRatio || 1, v: 1, X: 0, Y: 0 } : null,
+          whole,
+          panel: false,
+          file: "",
           draft: null,
           start: null,
           busy: false,
@@ -228,7 +306,10 @@ export function Overlay() {
           st.current.canPaste = v;
           rerender();
         });
-        render(c.getContext("2d")!, next.bitmap, sel, [], k(), null, null, sel ? DIM.framed : DIM.picking);
+        if (whole) {
+          fitBoard();
+          paint();
+        } else render(c.getContext("2d")!, next.bitmap, sel, [], k(), null, null, sel ? DIM.framed : DIM.picking);
         rerender();
         // The toolbar sits under the image; place it again once laid out.
         if (tall) requestAnimationFrame(() => rerender());
@@ -237,10 +318,24 @@ export function Overlay() {
     [],
   );
 
-  const toImg = (e: React.PointerEvent): Pt => {
-    const r = canvasRef.current!.getBoundingClientRect();
+  // The window can get its size after the capture arrives: fit the whiteboard again.
+  useEffect(() => {
+    const onResize = () => {
+      if (!st.current.board) return;
+      fitBoard();
+      paint();
+      rerender();
+    };
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, [paint]);
+
+  /** A point in the window (CSS pixels) as image pixels. */
+  const toImg = (e: { clientX: number; clientY: number }): Pt => {
     const kk = k();
-    return { x: (e.clientX - r.left) * kk, y: (e.clientY - r.top) * kk };
+    const b = st.current.board;
+    const o = b ? { left: b.X, top: b.Y } : canvasRef.current!.getBoundingClientRect();
+    return { x: (e.clientX - o.left) * kk, y: (e.clientY - o.top) * kk };
   };
 
   /** Save + copy what is on screen now. Only the newest save counts. */
@@ -250,14 +345,15 @@ export function Overlay() {
     const s = st.current;
     if (!s.sel || !shot.current) return;
     const my = ++saveSeq.current;
-    const png = exportRgba(shot.current.bitmap, s.sel, s.shapes, k());
+    const png = exportRgba(s.board ? null : shot.current.bitmap, s.sel, s.shapes, ds());
     s.status = "saving";
     rerender();
     saving.current = saving.current
       .then(() => saveCopy(png))
       .then(
-        () => {
+        (path) => {
           if (my !== saveSeq.current) return;
+          s.file = path.split(/[\\/]/).pop() ?? "";
           s.status = "saved";
           s.flashUntil = Date.now() + FLASH_MS;
           window.clearTimeout(flashTimer.current);
@@ -318,7 +414,7 @@ export function Overlay() {
   );
   const done = useCallback(() => finish(false), [finish]);
   const toStudio = useCallback(() => finish(true), [finish]);
-  /** The gallery button or `G`: the image is saved, so close and show the gallery. */
+  /** "Open the gallery" in the panel: the image is saved, so close and show the gallery. */
   const toGallery = useCallback(async () => {
     const s = st.current;
     if (s.busy || !s.sel || !shot.current) return;
@@ -435,8 +531,8 @@ export function Overlay() {
   }, []);
 
   const backToSelect = () => {
-    if (st.current.tall) return; // the long image is the capture now
-    Object.assign(st.current, { mode: "select", sel: null, shapes: [], draft: null, start: null, picked: null, drag: null, past: [] });
+    if (st.current.tall || st.current.whole) return; // the saved image is the capture now
+    Object.assign(st.current, { board: null, panel: false, mode: "select", sel: null, shapes: [], draft: null, start: null, picked: null, drag: null, past: [] });
     paint();
     rerender();
   };
@@ -459,7 +555,7 @@ export function Overlay() {
         return;
       }
       // A press on a marking picks it; dragging moves it.
-      const hit = hitShape(s.shapes, p, k());
+      const hit = hitShape(s.shapes, p, ds());
       if (s.imgCrop !== null && hit !== s.imgCrop) s.imgCrop = null;
       // A pasted image is a large target: pressing on it draws with the tool,
       // so arrows and marks can go on top of it. A click without a drag picks
@@ -479,7 +575,7 @@ export function Overlay() {
       else if (s.tool === "line") s.draft = { kind: "line", color, a: p, b: p };
       else if (s.tool === "plainArrow") s.draft = { kind: "plainArrow", color, a: p, b: p };
       else if (s.tool === "callout") s.draft = { kind: "callout", color, a: p, b: p, text: "" };
-      else if (s.tool === "text") s.draft = { kind: "text", color, a: p, size: TEXT.size * k(), text: "" };
+      else if (s.tool === "text") s.draft = { kind: "text", color, a: p, size: TEXT.size * ds(), text: "" };
       else {
         const n = s.shapes.filter((x) => x.kind === "arrow").length + 1;
         s.draft = { kind: "arrow", color, a: p, b: p, n };
@@ -501,7 +597,7 @@ export function Overlay() {
       if (!r.moved) remember(s);
       r.moved = true;
       const o = r.orig;
-      const next = o.kind === "text" ? resizeText(o, dx, k()) : o.kind === "image" ? resizeImage(o, dx, k()) : o;
+      const next = o.kind === "text" ? resizeText(o, dx, ds()) : o.kind === "image" ? resizeImage(o, dx, ds()) : o;
       s.shapes = s.shapes.map((x, i) => (i === r.i ? next : x));
       paint();
       rerender();
@@ -517,7 +613,7 @@ export function Overlay() {
       paint();
     } else if (s.mode === "edit" && !s.draft) {
       // Show that a marking under the pointer can be moved.
-      const over = hitShape(s.shapes, toImg(e), k()) >= 0;
+      const over = hitShape(s.shapes, toImg(e), ds()) >= 0;
       canvasRef.current!.style.cursor = over ? "move" : "";
     } else if (s.mode === "edit" && s.draft) {
       const p = toImg(e);
@@ -595,6 +691,8 @@ export function Overlay() {
     if (!prev) return;
     s.shapes = prev.shapes;
     if (prev.sel) s.sel = prev.sel;
+    s.board = prev.board;
+    fitBoard();
     s.picked = null;
     s.imgCrop = null;
     paint();
@@ -639,9 +737,43 @@ export function Overlay() {
     const s = st.current;
     if (e.button !== 0 || !s.sel || s.editing !== null) return;
     (e.currentTarget as Element).setPointerCapture(e.pointerId);
-    s.crop = { h, from: toImg(e), orig: s.sel, moved: false };
+    s.crop = { h, from: toImg(e), orig: s.sel, moved: false, at: { x: e.clientX, y: e.clientY } };
     s.hintGone = true;
     s.picked = null;
+    rerender();
+  };
+  /**
+   * An edge of the whiteboard follows the pointer. Held at the window's edge it
+   * keeps growing (`tick`), and everything on it is shown smaller and smaller.
+   */
+  const dragBoard = (tick: boolean) => {
+    const s = st.current;
+    const c = s.crop;
+    if (!c || !s.board || !s.sel) return window.clearInterval(growTimer.current);
+    const p = toImg({ clientX: c.at.x, clientY: c.at.y });
+    const right = window.innerWidth - GROW_ZONE - (s.panel ? PANEL_W : 0);
+    const out = {
+      w: c.h.includes("w") && c.at.x <= GROW_ZONE,
+      e: c.h.includes("e") && c.at.x >= right,
+      n: c.h.includes("n") && c.at.y <= GROW_ZONE,
+      s: c.h.includes("s") && c.at.y >= window.innerHeight - GROW_ZONE,
+    };
+    let { x: x1, y: y1 } = s.sel;
+    let x2 = x1 + s.sel.w;
+    let y2 = y1 + s.sel.h;
+    const gx = tick ? 0.012 * s.sel.w : 0;
+    const gy = tick ? 0.012 * s.sel.h : 0;
+    if (c.h.includes("w")) x1 = out.w ? x1 - gx : Math.min(p.x, x2 - MIN_CROP);
+    if (c.h.includes("e")) x2 = out.e ? x2 + gx : Math.max(p.x, x1 + MIN_CROP);
+    if (c.h.includes("n")) y1 = out.n ? y1 - gy : Math.min(p.y, y2 - MIN_CROP);
+    if (c.h.includes("s")) y2 = out.s ? y2 + gy : Math.max(p.y, y1 + MIN_CROP);
+    s.sel = capBoard({ x: Math.round(x1), y: Math.round(y1), w: Math.round(x2 - x1), h: Math.round(y2 - y1) }, s.sel);
+    window.clearInterval(growTimer.current);
+    if (out.w || out.e || out.n || out.s) {
+      if (tick) fitBoard();
+      growTimer.current = window.setInterval(() => dragBoard(true), 16);
+    }
+    paint();
     rerender();
   };
   const onCropMove = (e: React.PointerEvent) => {
@@ -649,6 +781,13 @@ export function Overlay() {
     const c = s.crop;
     if (!c || !shot.current) return;
     e.stopPropagation();
+    if (s.board) {
+      if (!c.moved && Math.hypot(e.clientX - c.at.x, e.clientY - c.at.y) < 2) return;
+      if (!c.moved) remember(s);
+      c.moved = true;
+      c.at = { x: e.clientX, y: e.clientY };
+      return dragBoard(false);
+    }
     const p = toImg(e);
     const dx = p.x - c.from.x;
     const dy = p.y - c.from.y;
@@ -673,8 +812,13 @@ export function Overlay() {
     const s = st.current;
     if (!s.crop) return;
     e.stopPropagation();
+    window.clearInterval(growTimer.current);
     if (s.crop.moved) scheduleSave();
     s.crop = null;
+    if (s.board) {
+      fitBoard();
+      paint();
+    }
     rerender();
   };
 
@@ -717,18 +861,18 @@ export function Overlay() {
     rerender();
   };
 
-  /** An edge handle of a pasted image in crop mode: drag it to crop. */
+  /** An edge handle of a picked pasted image: drag it to crop. */
   const onImgCropDown = (h: Edge) => (e: React.PointerEvent) => {
     e.stopPropagation();
     const s = st.current;
-    if (e.button !== 0 || s.imgCrop === null) return;
+    if (e.button !== 0 || s.picked === null) return;
     (e.currentTarget as Element).setPointerCapture(e.pointerId);
-    s.icrop = { h, from: toImg(e), orig: s.shapes[s.imgCrop], moved: false };
+    s.icrop = { h, from: toImg(e), orig: s.shapes[s.picked], moved: false };
   };
   const onImgCropMove = (e: React.PointerEvent) => {
     const s = st.current;
     const c = s.icrop;
-    if (!c || s.imgCrop === null || c.orig.kind !== "image") return;
+    if (!c || s.picked === null || c.orig.kind !== "image") return;
     e.stopPropagation();
     const p = toImg(e);
     const dx = p.x - c.from.x;
@@ -736,8 +880,8 @@ export function Overlay() {
     if (!c.moved && Math.hypot(dx, dy) < 2 * k()) return;
     if (!c.moved) remember(s);
     c.moved = true;
-    const next = cropImage(c.orig, c.h, dx, dy, k());
-    s.shapes = s.shapes.map((x, i) => (i === s.imgCrop ? next : x));
+    const next = cropImage(c.orig, c.h, dx, dy, ds());
+    s.shapes = s.shapes.map((x, i) => (i === s.picked ? next : x));
     paint();
     rerender();
   };
@@ -759,11 +903,24 @@ export function Overlay() {
     const s = st.current;
     if (s.mode !== "edit" || !s.sel || s.busy) return;
     const img = await getPaste();
-    if (!img || st.current.mode !== "edit" || !s.sel) return img?.bitmap.close();
+    if (!img || st.current.mode !== "edit") return img?.bitmap.close();
+    placeImage(img);
+  };
+
+  /** Puts an image on top: in the middle of the frame, or around `at` (image pixels). */
+  const placeImage = (img: Shot, at?: Pt) => {
+    const s = st.current;
+    if (!s.sel) return img.bitmap.close();
+    if (s.editing !== null) commitText();
     const f = Math.min(1, (0.4 * s.sel.w) / img.w, (0.6 * s.sel.h) / img.h);
     const w = img.w * f;
     const h = img.h * f;
-    const a = { x: s.sel.x + (s.sel.w - w) / 2, y: s.sel.y + (s.sel.h - h) / 2 };
+    const mid = at ?? { x: s.sel.x + s.sel.w / 2, y: s.sel.y + s.sel.h / 2 };
+    // Dropped near or outside the edge: all of it still lands inside the frame.
+    const a = {
+      x: clamp(mid.x - w / 2, s.sel.x, s.sel.x + s.sel.w - w),
+      y: clamp(mid.y - h / 2, s.sel.y, s.sel.y + s.sel.h - h),
+    };
     remember(s);
     s.shapes = [...s.shapes, { kind: "image", color: "#15162b", a, w, h, src: img.bitmap, crop: { x: 0, y: 0, w: img.w, h: img.h } }];
     s.picked = s.shapes.length - 1;
@@ -774,13 +931,55 @@ export function Overlay() {
     scheduleSave();
   };
 
-  /** Double-click on a comment: type in it again. On a pasted image: crop it. */
+  /** A screenshot from the panel, dropped at a point in the window or clicked. */
+  const placeCapture = async (blob: Blob, at: Pt | null) => {
+    const bitmap = await createImageBitmap(blob);
+    if (st.current.mode !== "edit") return bitmap.close();
+    placeImage({ bitmap, w: bitmap.width, h: bitmap.height }, at ? toImg({ clientX: at.x, clientY: at.y }) : undefined);
+  };
+
+  /** `G` or the gallery button: your screenshots beside the image, to drag onto it. */
+  const togglePanel = () => {
+    const s = st.current;
+    if (s.mode !== "edit" || s.busy) return;
+    s.panel = !s.panel;
+    fitBoard();
+    paint();
+    rerender();
+  };
+
+  /**
+   * `W`: room around the screenshot, like a whiteboard (Henning 2026.12.22). The
+   * frame grows on every side in white and the view zooms out so all of it
+   * shows. Again = more room; the handles on the frame set the exact size.
+   */
+  const moreRoom = () => {
+    const s = st.current;
+    if (s.mode !== "edit" || !s.sel || !shot.current || s.busy || s.tall) return;
+    if (s.editing !== null) commitText();
+    remember(s);
+    if (!s.board) {
+      const scale = k();
+      s.shapes = [baseShape(shot.current.bitmap, s.sel), ...s.shapes];
+      s.board = { ds: scale, v: scale, X: 0, Y: 0 };
+    }
+    const dx = Math.round(s.sel.w * BOARD_STEP);
+    const dy = Math.round(s.sel.h * BOARD_STEP);
+    s.sel = capBoard({ x: s.sel.x - dx, y: s.sel.y - dy, w: s.sel.w + 2 * dx, h: s.sel.h + 2 * dy }, s.sel);
+    s.picked = null;
+    s.imgCrop = null;
+    s.hintGone = true;
+    fitBoard();
+    paint();
+    rerender();
+    scheduleSave();
+  };
+
+  /** Double-click on a comment: type in it again. On a pasted image: crop it, also by its corners. */
   const onDouble = (e: React.MouseEvent) => {
     const s = st.current;
     if (s.mode !== "edit" || s.editing !== null) return;
-    const r = canvasRef.current!.getBoundingClientRect();
-    const kk = k();
-    const i = hitShape(s.shapes, { x: (e.clientX - r.left) * kk, y: (e.clientY - r.top) * kk }, kk);
+    const i = hitShape(s.shapes, toImg(e), ds());
     if (i >= 0 && s.shapes[i].kind === "image") {
       s.picked = i;
       s.imgCrop = i;
@@ -835,7 +1034,8 @@ export function Overlay() {
         deletePicked();
       }
       else if (STUDIO && key === "s" && !e.ctrlKey && !e.altKey) toStudio();
-      else if (!STUDIO && key === "g" && !e.ctrlKey && !e.altKey) toGallery();
+      else if (!STUDIO && key === "g" && !e.ctrlKey && !e.altKey) togglePanel();
+      else if (key === "w" && !e.ctrlKey && !e.altKey) moreRoom();
       else if (!e.ctrlKey && !e.altKey) {
         const t = TOOLS.find((x) => x.key.toLowerCase() === key);
         if (t) setTool(t.id);
@@ -843,7 +1043,7 @@ export function Overlay() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [done, abort, toStudio, toGallery, finishLong]);
+  }, [done, abort, toStudio, finishLong]);
 
   // Esc from the core (the editor may not have the keyboard): same rules as
   // the key, including finishing a comment that is being typed.
@@ -871,11 +1071,21 @@ export function Overlay() {
 
   const s = st.current;
   const kk = k();
+  const dd = ds();
+  /** How much smaller than normal markings show on a zoomed-out whiteboard. */
+  const zoom = dd / kk;
   const selCss = s.sel && { x: s.sel.x / kk, y: s.sel.y / kk, w: s.sel.w / kk, h: s.sel.h / kk };
   // A long image is shown at the scale it was taken at, as tall as it is.
   const dpr = window.devicePixelRatio || 1;
   const sheet: React.CSSProperties | undefined =
-    s.tall && shot.current ? { width: shot.current.w / dpr, height: shot.current.h / dpr } : undefined;
+    s.tall && shot.current ? { width: shot.current.w / dpr, height: shot.current.h / dpr }
+      : s.board
+        ? { inset: "auto", left: s.board.X, top: s.board.Y } // the image's 0,0, so markings keep their coordinates
+        : undefined;
+  // The panel lies where the frame leaves most space.
+  const side = s.board || !selCss || window.innerWidth - (selCss.x + selCss.w) >= selCss.x ? "right" : "left";
+  const barMin = BAR_HALF + (s.panel && side === "left" ? PANEL_W : 0);
+  const barMax = window.innerWidth - BAR_HALF - (s.panel && side === "right" ? PANEL_W : 0);
 
   let bar: React.CSSProperties | undefined;
   if (s.mode === "edit" && s.tall && selCss) {
@@ -885,16 +1095,18 @@ export function Overlay() {
     const H = 54;
     const bottom = (r?.top ?? 0) + selCss.y + selCss.h;
     const top = Math.max(16, Math.min(bottom + 12, window.innerHeight - H - 16));
-    const center = Math.min(Math.max((r?.left ?? 0) + selCss.x + selCss.w / 2, 300), window.innerWidth - 300);
+    const center = Math.min(Math.max((r?.left ?? 0) + selCss.x + selCss.w / 2, barMin), barMax);
     bar = { position: "fixed", top, left: center };
   } else if ((s.mode === "edit" || s.mode === "long") && selCss) {
     // Under the area, also while a long screenshot runs, so Done and the tools
     // never disappear.
     const H = 52;
-    let top = selCss.y + selCss.h + 12;
-    if (top + H > window.innerHeight - 8) top = selCss.y - H - 12;
-    if (top < 8) top = selCss.y + selCss.h - H - 12;
-    const center = Math.min(Math.max(selCss.x + selCss.w / 2, 300), window.innerWidth - 300);
+    const x = selCss.x + (s.board?.X ?? 0);
+    const y = selCss.y + (s.board?.Y ?? 0);
+    let top = y + selCss.h + 12;
+    if (top + H > window.innerHeight - 8) top = y - H - 12;
+    if (top < 8) top = Math.min(y + selCss.h, window.innerHeight) - H - 12;
+    const center = Math.min(Math.max(x + selCss.w / 2, barMin), barMax);
     bar = { top, left: center };
   }
 
@@ -910,6 +1122,7 @@ export function Overlay() {
       <canvas
         ref={canvasRef}
         className="screen"
+        style={s.board ? { inset: "auto", left: -s.board.X, top: -s.board.Y } : undefined}
         onPointerDown={onDown}
         onPointerMove={onMove}
         onPointerUp={onUp}
@@ -931,7 +1144,7 @@ export function Overlay() {
       )}
 
       {selCss && s.mode !== "idle" && !s.tall && (
-        <div className="size" style={{ left: selCss.x, top: Math.max(selCss.y - 28, 4) }}>
+        <div className="size" style={{ left: selCss.x, top: s.board ? selCss.y - 28 : Math.max(selCss.y - 28, 4) }}>
           {Math.round(s.sel!.w)} × {s.mode === "long" ? s.longH : Math.round(s.sel!.h)}
         </div>
       )}
@@ -1002,8 +1215,8 @@ export function Overlay() {
             <div
               key={h}
               className={`crop-h${s.crop?.h === h ? " on" : ""}`}
-              title={t.cropTitle}
-              style={{ left: clamp(pos[h][0], 7, W - 7), top: clamp(pos[h][1], 7, H - 7), cursor: CURSOR[h] }}
+              title={s.board ? t.boardEdge : t.cropTitle}
+              style={{ left: s.board ? pos[h][0] : clamp(pos[h][0], 7, W - 7), top: s.board ? pos[h][1] : clamp(pos[h][1], 7, H - 7), cursor: CURSOR[h] }}
               onPointerDown={onCropDown(h)}
               onPointerMove={onCropMove}
               onPointerUp={onCropUp}
@@ -1016,7 +1229,7 @@ export function Overlay() {
         (() => {
           const sh = s.shapes[s.editing];
           if (sh?.kind !== "callout") return null;
-          const { box } = calloutLayout(sh.text || t.writeComment, sh.a, kk);
+          const { box } = calloutLayout(sh.text || t.writeComment, sh.a, dd);
           return (
             <textarea
               className="comment"
@@ -1029,9 +1242,9 @@ export function Overlay() {
                 width: box.w / kk + 2,
                 height: box.h / kk,
                 borderColor: sh.color,
-                fontSize: CALLOUT.font,
-                lineHeight: `${CALLOUT.lineH}px`,
-                padding: `${CALLOUT.padY - CALLOUT.border}px ${CALLOUT.padX - CALLOUT.border}px`,
+                fontSize: CALLOUT.font * zoom,
+                lineHeight: `${CALLOUT.lineH * zoom}px`,
+                padding: `${Math.max(0, CALLOUT.padY * zoom - CALLOUT.border)}px ${Math.max(0, CALLOUT.padX * zoom - CALLOUT.border)}px`,
               }}
               onChange={(e) => setText(e.target.value)}
               onPointerDown={(e) => e.stopPropagation()}
@@ -1092,7 +1305,7 @@ export function Overlay() {
         s.editing === null &&
         (() => {
           const sh = s.shapes[s.picked];
-          const f = shapeFrame(sh, kk);
+          const f = shapeFrame(sh, dd);
           // An image: the handle sits on its own corner.
           const at = sh.kind === "image" ? { x: sh.a.x + sh.w, y: sh.a.y + sh.h } : { x: f.x + f.w, y: f.y + f.h };
           return (
@@ -1136,8 +1349,9 @@ export function Overlay() {
         s.editing === null &&
         !s.drag?.moved &&
         (() => {
-          // A picked pasted image says how to crop it; in crop mode its edges
-          // get the same small handles as the frame (1.3).
+          // A picked pasted image has a crop handle on each edge at once (1.3.1:
+          // behind a double-click nobody found them); its corner resizes it. A
+          // double-click puts crop handles on the corners too.
           const sh = s.shapes[s.picked] as Extract<Shape, { kind: "image" }>;
           const x = sh.a.x / kk;
           const y = sh.a.y / kk;
@@ -1153,8 +1367,7 @@ export function Overlay() {
               <div className="img-hint" style={{ left: x, top: y + h + 10 }}>
                 {cropping ? t.cropImageDone : t.cropImage}
               </div>
-              {cropping &&
-                HANDLES.map((hd) => (
+              {HANDLES.filter((hd) => cropping || hd.length === 1).map((hd) => (
                   <div
                     key={hd}
                     className={`crop-h${s.icrop?.h === hd ? " on" : ""}`}
@@ -1164,7 +1377,7 @@ export function Overlay() {
                     onPointerMove={onImgCropMove}
                     onPointerUp={onImgCropUp}
                   />
-                ))}
+              ))}
             </>
           );
         })()}
@@ -1174,7 +1387,7 @@ export function Overlay() {
         s.shapes[s.picked] &&
         (() => {
           const sh = s.shapes[s.picked];
-          const f = shapeFrame(sh, kk);
+          const f = shapeFrame(sh, dd);
           // The x sits top-right; if an arrow end's handle is near, it moves to
           // another corner, so a press meant for the tip never deletes.
           const ends = "b" in sh ? [sh.a, sh.b] : [];
@@ -1223,6 +1436,9 @@ export function Overlay() {
             />
           ))}
           <span className="sep" />
+          <button className="tool" title={t.board} disabled={s.tall || s.mode === "long"} onClick={moreRoom}>
+            <Icon name="board" />
+          </button>
           <button className="tool" title={t.undo} disabled={!s.past.length} onClick={undo}>
             <Icon name="undo" />
           </button>
@@ -1233,9 +1449,9 @@ export function Overlay() {
             <>
               <span className="sep" />
               <button
-                className="tool"
+                className={`tool ${s.panel ? "on" : ""}`}
                 title={t.toGallery}
-                onClick={() => void (s.mode === "long" ? finishLong("edit").then(() => toGallery()) : toGallery())}
+                onClick={() => void (s.mode === "long" ? finishLong("edit").then(togglePanel) : togglePanel())}
               >
                 <Icon name="gallery" />
               </button>
@@ -1263,6 +1479,10 @@ export function Overlay() {
             );
           })()}
         </div>
+      )}
+
+      {s.mode === "edit" && s.panel && (
+        <GalleryPanel side={side} skip={s.file} onPlace={(b, at) => void placeCapture(b, at)} onOpenGallery={() => void toGallery()} onClose={togglePanel} />
       )}
 
       {!inTauri && s.mode === "idle" && s.toast && <div className="toast">{s.toast}</div>}
