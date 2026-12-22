@@ -112,6 +112,8 @@ export function Overlay() {
     resize: null as { i: number; from: Pt; orig: Shape; moved: boolean } | null,
     /** Ctrl+V has an image to paste: the frame says so. */
     canPaste: false,
+    /** One end of a picked arrow being dragged: `b` the tip, `a` the start. */
+    end: null as { i: number; which: "a" | "b"; from: Pt; orig: Shape; moved: boolean } | null,
     /** A press on a pasted image that is not picked: a click picks it, a drag draws on it. */
     pickOnClick: null as number | null,
     /** The pasted image whose edges are being cropped (after a double-click). */
@@ -676,6 +678,45 @@ export function Overlay() {
     rerender();
   };
 
+  /**
+   * The tip of a picked arrow, numbered arrow or comment (and the start of a
+   * plain arrow or line): drag it to move only that end. The number or the
+   * comment box stays where it is (Henning 2026.12.22).
+   */
+  const onEndDown = (which: "a" | "b") => (e: React.PointerEvent) => {
+    e.stopPropagation();
+    const s = st.current;
+    if (e.button !== 0 || s.picked === null) return;
+    (e.currentTarget as Element).setPointerCapture(e.pointerId);
+    s.end = { i: s.picked, which, from: toImg(e), orig: s.shapes[s.picked], moved: false };
+  };
+  const onEndMove = (e: React.PointerEvent) => {
+    const s = st.current;
+    const c = s.end;
+    if (!c || !("b" in c.orig)) return;
+    e.stopPropagation();
+    const p = toImg(e);
+    const dx = p.x - c.from.x;
+    const dy = p.y - c.from.y;
+    if (!c.moved && Math.hypot(dx, dy) < 2 * k()) return;
+    if (!c.moved) remember(s);
+    c.moved = true;
+    const o = c.orig;
+    const q = c.which === "b" ? o.b : o.a;
+    const next = { ...o, [c.which]: { x: q.x + dx, y: q.y + dy } } as Shape;
+    s.shapes = s.shapes.map((x, i) => (i === c.i ? next : x));
+    paint();
+    rerender();
+  };
+  const onEndUp = (e: React.PointerEvent) => {
+    const s = st.current;
+    if (!s.end) return;
+    e.stopPropagation();
+    if (s.end.moved) scheduleSave();
+    s.end = null;
+    rerender();
+  };
+
   /** An edge handle of a pasted image in crop mode: drag it to crop. */
   const onImgCropDown = (h: Edge) => (e: React.PointerEvent) => {
     e.stopPropagation();
@@ -1068,6 +1109,29 @@ export function Overlay() {
 
       {s.mode === "edit" &&
         s.picked !== null &&
+        s.editing === null &&
+        !s.drag?.moved &&
+        (() => {
+          // Arrows and comments: a round handle on the tip moves only where it
+          // points; a plain arrow or line also gets one on its start.
+          const sh = s.shapes[s.picked];
+          if (!sh || !("b" in sh)) return null;
+          const ends: ("a" | "b")[] = sh.kind === "plainArrow" || sh.kind === "line" ? ["a", "b"] : ["b"];
+          return ends.map((which) => (
+            <div
+              key={which}
+              className={`end-h${s.end?.which === which ? " on" : ""}`}
+              title={which === "b" ? t.moveTip : t.moveStart}
+              style={{ left: sh[which].x / kk, top: sh[which].y / kk }}
+              onPointerDown={onEndDown(which)}
+              onPointerMove={onEndMove}
+              onPointerUp={onEndUp}
+            />
+          ));
+        })()}
+
+      {s.mode === "edit" &&
+        s.picked !== null &&
         s.shapes[s.picked]?.kind === "image" &&
         s.editing === null &&
         !s.drag?.moved &&
@@ -1109,12 +1173,24 @@ export function Overlay() {
         s.picked !== null &&
         s.shapes[s.picked] &&
         (() => {
-          const f = shapeFrame(s.shapes[s.picked], kk);
+          const sh = s.shapes[s.picked];
+          const f = shapeFrame(sh, kk);
+          // The x sits top-right; if an arrow end's handle is near, it moves to
+          // another corner, so a press meant for the tip never deletes.
+          const ends = "b" in sh ? [sh.a, sh.b] : [];
+          const near = (x: number, y: number) => ends.some((q) => Math.hypot(q.x / kk - x - 12, q.y / kk - y - 12) < 40);
+          const corners: [number, number][] = [
+            [(f.x + f.w) / kk - 12, f.y / kk - 12],
+            [f.x / kk - 12, f.y / kk - 12],
+            [(f.x + f.w) / kk - 12, (f.y + f.h) / kk - 12],
+            [f.x / kk - 12, (f.y + f.h) / kk - 12],
+          ];
+          const [xl, xt] = corners.find(([x, y]) => !near(x, y)) ?? corners[0];
           return (
             <button
               className="pick-x"
               title={t.deleteMark}
-              style={{ left: (f.x + f.w) / kk - 12, top: f.y / kk - 12 }}
+              style={{ left: xl, top: xt }}
               onPointerDown={(e) => e.stopPropagation()}
               onClick={deletePicked}
             >

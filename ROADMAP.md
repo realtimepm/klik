@@ -5,6 +5,7 @@ Klik grows one feature at a time, each as a new version. Ideas and votes: [issue
 ## 1.3: screenshot in a screenshot, a small whiteboard
 - `Ctrl+V` in the editor puts an image on top of your screenshot: what you copied before the screenshot, or since. Move it, resize it by its corner, double-click to crop it, add arrows and marks on top. Several images, newest on top. Henning 2026.12.21: "I use it a bit like a whiteboard, to tell a story."
 - An arrow without a number (`I`).
+- Move only the tip of a numbered arrow or a comment: pick it and drag the small round handle on the tip; the number or the text stays where it is.
 - The numbered circles lose their white outline; the number is dark on gold.
 - Next (1.3.1): drag an image in from the gallery, Explorer or another program.
 
