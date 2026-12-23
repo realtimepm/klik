@@ -36,7 +36,7 @@ The gallery
 All your screenshots in one place, newest first. Click one to mark or crop it again. Drag one into Teams, Outlook or a folder to use it there.
 
 One click from the taskbar
-Pin Klik to the taskbar and one click on its icon takes a screenshot. If another program already uses Ctrl+Alt+S, Klik picks a free key and shows it.
+Pin Klik to the taskbar and one click on its icon opens all your screenshots. If another program already uses Ctrl+Alt+S, Klik picks a free key and shows it.
 
 Private by design
 No account, no ads, no tracking. Screenshots stay on your PC. Klik sends nothing over the internet.

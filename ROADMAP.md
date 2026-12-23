@@ -2,7 +2,15 @@
 
 Klik grows one feature at a time, each as a new version. Ideas and votes: [issues](https://github.com/HenningKristensenDK/klik/issues).
 
+## 1.3: screenshot in a screenshot, a small whiteboard
+- `Ctrl+V` in the editor puts an image on top of your screenshot: what you copied before the screenshot, or since. Move it, resize it by its corner, double-click to crop it, add arrows and marks on top. Several images, newest on top. Henning 2026.12.21: "I use it a bit like a whiteboard, to tell a story."
+- An arrow without a number (`I`).
+- Move only the tip of a numbered arrow or a comment: pick it and drag the small round handle on the tip; the number or the text stays where it is.
+- The numbered circles lose their white outline; the number is dark on gold.
+- Next (1.3.1): drag an image in from the gallery, Explorer or another program.
+
 ## 1.2: the gallery one click away
+- 1.2.2: a click on the Klik icon (taskbar, Start menu) opens the gallery with all your screenshots; `Ctrl+Alt+S`, "New screenshot" and the tray icon take screenshots.
 - 1.2.1: the hotkey is `Ctrl+Alt+S`, all under the left hand (`Ctrl+Alt+K` is now the first fallback). Long screenshot fixes from Henning's test: a browser page no longer comes out as the same content again and again; the toolbar stays while you scroll and sits under the long image; your screen shows behind the long image under light navy, not dark Ink; the hint in the frame is one line, "Scroll for more". `Klik.msix` for the Microsoft Store is built with every release. Right-click on the taskbar icon shows only Windows' own items; the gallery is `G` in the editor.
 - A gallery button (`G`) in the editor: the screenshot is saved, the gallery opens, "New screenshot" leads back.
 - The first start after installing opens the gallery, with one line that asks Windows to pin Klik to the taskbar. The line goes once Klik is pinned.
@@ -47,7 +55,8 @@ Klik grows one feature at a time, each as a new version. Ideas and votes: [issue
 - **Studio 2:** rethought around one job, from your screenshots to a finished post or deck, with Claude writing the story.
 - **0.4.0 Video of the area:** one video button (key `R`), webcam bubble, voice, 16:9, 4:5 or 1:1, MP4 to `Videos\Klik` and the clipboard.
 - **Microsoft Store:** one-click install, signed, automatic updates. Listing in English and Danish and the privacy policy are ready in `docs/store/` and `PRIVACY.md`. Every build now also makes `Klik.msix`, which starts Klik at login and keeps the Claude Code connection working (`docs/store/msix.md`). Next: a sideload test on Windows, the Partner Center identity, Windows screenshots and the submission.
-- **Start at login for the normal installer**, as the Store version already does.
+- **Start at login for the normal installer**, as the Store version already does: after a restart `Ctrl+Alt+S` does nothing until Klik is opened once. Henning's biggest everyday gap (Windows test 2026.11.30).
+- **Silent upgrade:** `Klik-setup.exe /S` over 1.2.0 exits with code 2 and installs nothing (`/P` works). Cause not found yet; likely Klik still running.
 - **Studio canvas and crop:** combine screenshots on one free canvas, and crop a screenshot so app text stays readable on a phone.
 - **Step capture:** one screenshot per click, as a numbered guide.
 

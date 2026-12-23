@@ -38,7 +38,7 @@ Galleriet
 Alle dine screenshots samlet, nyeste først. Klik på et for at markere eller beskære det igen. Træk et ind i Teams, Outlook eller en mappe for at bruge det dér.
 
 Ét klik fra proceslinjen
-Fastgør Klik til proceslinjen, så tager ét klik på ikonet et screenshot. Hvis et andet program allerede bruger Ctrl+Alt+S, vælger Klik en ledig tast og viser den.
+Fastgør Klik til proceslinjen, så åbner ét klik på ikonet alle dine screenshots. Hvis et andet program allerede bruger Ctrl+Alt+S, vælger Klik en ledig tast og viser den.
 
 Privat fra starten
 Ingen konto, ingen reklamer, ingen sporing. Dine screenshots bliver på din pc. Klik sender intet over internettet.

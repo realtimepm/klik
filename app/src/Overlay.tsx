@@ -11,6 +11,8 @@ import {
   longStart,
   longStep,
   loadBehind,
+  getPaste,
+  pasteAvailable,
   onCaptured,
   onEscape,
   onLongProgress,
@@ -18,7 +20,7 @@ import {
   showOverlay,
   type Shot,
 } from "./bridge";
-import { CALLOUT, DIM, TEXT, TEXT_FONT, calloutLayout, hitShape, moveShape, renumber, resizeText, shapeFrame, textInk, textLayout, exportRgba, normRect, render, type Pt, type Rect, type Shape, type Tool } from "./draw";
+import { CALLOUT, DIM, TEXT, TEXT_FONT, calloutLayout, cropImage, hitShape, moveShape, renumber, resizeImage, resizeText, shapeFrame, textInk, textLayout, exportRgba, normRect, render, type Edge, type Pt, type Rect, type Shape, type Tool } from "./draw";
 import { Icon } from "./icons";
 import { t } from "./i18n";
 import { VERSION } from "./version";
@@ -35,6 +37,7 @@ const DEFAULT_COLORS: Record<Tool, string> = {
   pen: "#E63946",
   line: "#E63946",
   arrow: "#0D08D2",
+  plainArrow: "#0D08D2",
   callout: "#0D08D2",
   text: "#070474",
 };
@@ -51,10 +54,17 @@ const CURSOR: Record<Handle, string> = { nw: "nwse-resize", se: "nwse-resize", n
 /** Smallest frame a crop leaves, image pixels. */
 const MIN_CROP = 16;
 const clamp = (v: number, lo: number, hi: number) => Math.min(Math.max(v, lo), hi);
+/** Whether a marking being drawn has moved more than `tol` from where it started. */
+const moved = (d: Shape, tol: number): boolean => {
+  if ("pts" in d) return d.pts.some((q) => Math.hypot(q.x - d.pts[0].x, q.y - d.pts[0].y) > tol);
+  if ("b" in d) return Math.hypot(d.b.x - d.a.x, d.b.y - d.a.y) > tol;
+  return false;
+};
 
 const TOOLS: { id: Tool; key: string; label: string }[] = [
   { id: "highlight", key: "M", label: t.highlight },
   { id: "arrow", key: "A", label: t.arrow },
+  { id: "plainArrow", key: "I", label: t.plainArrow },
   { id: "callout", key: "K", label: t.callout },
   { id: "pen", key: "P", label: t.pen },
   { id: "line", key: "L", label: t.line },
@@ -99,7 +109,17 @@ export function Overlay() {
     /** A crop handle being dragged. */
     crop: null as { h: Handle; from: Pt; orig: Rect; moved: boolean } | null,
     /** The corner of a picked text box being dragged to resize it. */
-    resize: null as { i: number; from: Pt; orig: Extract<Shape, { kind: "text" }>; moved: boolean } | null,
+    resize: null as { i: number; from: Pt; orig: Shape; moved: boolean } | null,
+    /** Ctrl+V has an image to paste: the frame says so. */
+    canPaste: false,
+    /** One end of a picked arrow being dragged: `b` the tip, `a` the start. */
+    end: null as { i: number; which: "a" | "b"; from: Pt; orig: Shape; moved: boolean } | null,
+    /** A press on a pasted image that is not picked: a click picks it, a drag draws on it. */
+    pickOnClick: null as number | null,
+    /** The pasted image whose edges are being cropped (after a double-click). */
+    imgCrop: null as number | null,
+    /** An edge of that image being dragged. */
+    icrop: null as { h: Edge; from: Pt; orig: Shape; moved: boolean } | null,
     /** Done reads "Copied" until this time, so people see it is already on the clipboard. */
     flashUntil: 0,
   });
@@ -200,6 +220,13 @@ export function Overlay() {
           resize: null,
           flashUntil: 0,
           bounds: sel,
+          canPaste: false,
+          imgCrop: null,
+          icrop: null,
+        });
+        void pasteAvailable().then((v) => {
+          st.current.canPaste = v;
+          rerender();
         });
         render(c.getContext("2d")!, next.bitmap, sel, [], k(), null, null, sel ? DIM.framed : DIM.picking);
         rerender();
@@ -433,7 +460,13 @@ export function Overlay() {
       }
       // A press on a marking picks it; dragging moves it.
       const hit = hitShape(s.shapes, p, k());
-      if (hit >= 0) {
+      if (s.imgCrop !== null && hit !== s.imgCrop) s.imgCrop = null;
+      // A pasted image is a large target: pressing on it draws with the tool,
+      // so arrows and marks can go on top of it. A click without a drag picks
+      // it; once picked, a drag moves it.
+      const onImage = hit >= 0 && s.shapes[hit].kind === "image" && s.picked !== hit;
+      s.pickOnClick = onImage ? hit : null;
+      if (hit >= 0 && !onImage) {
         s.picked = hit;
         s.drag = { i: hit, from: p, orig: s.shapes[hit], moved: false };
         paint();
@@ -444,6 +477,7 @@ export function Overlay() {
       const color = s.colors[s.tool];
       if (s.tool === "highlight" || s.tool === "pen") s.draft = { kind: s.tool, color, pts: [p] };
       else if (s.tool === "line") s.draft = { kind: "line", color, a: p, b: p };
+      else if (s.tool === "plainArrow") s.draft = { kind: "plainArrow", color, a: p, b: p };
       else if (s.tool === "callout") s.draft = { kind: "callout", color, a: p, b: p, text: "" };
       else if (s.tool === "text") s.draft = { kind: "text", color, a: p, size: TEXT.size * k(), text: "" };
       else {
@@ -466,7 +500,9 @@ export function Overlay() {
       if (!r.moved && Math.abs(dx) < 2 * k()) return;
       if (!r.moved) remember(s);
       r.moved = true;
-      s.shapes = s.shapes.map((x, i) => (i === r.i ? resizeText(r.orig, dx, k()) : x));
+      const o = r.orig;
+      const next = o.kind === "text" ? resizeText(o, dx, k()) : o.kind === "image" ? resizeImage(o, dx, k()) : o;
+      s.shapes = s.shapes.map((x, i) => (i === r.i ? next : x));
       paint();
       rerender();
     } else if (s.mode === "edit" && s.drag) {
@@ -490,7 +526,7 @@ export function Overlay() {
         // Shift = straight stroke
         if (e.shiftKey) d.pts = [d.pts[0], p];
         else d.pts.push(p);
-      } else if (d.kind === "line" || d.kind === "arrow" || d.kind === "callout") d.b = p;
+      } else if (d.kind === "line" || d.kind === "arrow" || d.kind === "plainArrow" || d.kind === "callout") d.b = p;
       paint();
     }
   };
@@ -511,7 +547,21 @@ export function Overlay() {
     } else if (s.mode === "edit" && s.drag) {
       if (s.drag.moved) scheduleSave();
       s.drag = null;
+    } else if (s.mode === "edit" && s.draft && s.pickOnClick !== null && s.draft.kind !== "text" && !moved(s.draft, 3 * k())) {
+      // A click on a pasted image: pick it instead of drawing.
+      s.picked = s.pickOnClick;
+      s.pickOnClick = null;
+      s.draft = null;
     } else if (s.mode === "edit" && s.draft) {
+      s.pickOnClick = null;
+      const d = s.draft;
+      // A click without a drag makes no arrow (there is no number to show).
+      if (d.kind === "plainArrow" && Math.hypot(d.b.x - d.a.x, d.b.y - d.a.y) < 6 * k()) {
+        s.draft = null;
+        paint();
+        rerender();
+        return;
+      }
       remember(s);
       s.shapes = [...s.shapes, s.draft];
       if (s.draft.kind === "callout" || s.draft.kind === "text") s.editing = s.shapes.length - 1; // type now, save on commit
@@ -546,6 +596,7 @@ export function Overlay() {
     s.shapes = prev.shapes;
     if (prev.sel) s.sel = prev.sel;
     s.picked = null;
+    s.imgCrop = null;
     paint();
     rerender();
     scheduleSave();
@@ -557,16 +608,17 @@ export function Overlay() {
     remember(s);
     s.shapes = renumber(s.shapes.filter((_, i) => i !== s.picked));
     s.picked = null;
+    s.imgCrop = null;
     paint();
     rerender();
     scheduleSave();
   };
-  /** The corner of a picked text box: drag it to make the text larger or smaller. */
+  /** The corner of a picked text box or image: drag it to make it larger or smaller. */
   const onResizeDown = (e: React.PointerEvent) => {
     e.stopPropagation();
     const s = st.current;
     const sh = s.picked !== null ? s.shapes[s.picked] : undefined;
-    if (e.button !== 0 || sh?.kind !== "text") return;
+    if (e.button !== 0 || (sh?.kind !== "text" && sh?.kind !== "image")) return;
     (e.currentTarget as Element).setPointerCapture(e.pointerId);
     s.resize = { i: s.picked!, from: toImg(e), orig: sh, moved: false };
   };
@@ -626,13 +678,116 @@ export function Overlay() {
     rerender();
   };
 
-  /** Double-click on a comment: type in it again. */
+  /**
+   * The tip of a picked arrow, numbered arrow or comment (and the start of a
+   * plain arrow or line): drag it to move only that end. The number or the
+   * comment box stays where it is (Henning 2026.12.22).
+   */
+  const onEndDown = (which: "a" | "b") => (e: React.PointerEvent) => {
+    e.stopPropagation();
+    const s = st.current;
+    if (e.button !== 0 || s.picked === null) return;
+    (e.currentTarget as Element).setPointerCapture(e.pointerId);
+    s.end = { i: s.picked, which, from: toImg(e), orig: s.shapes[s.picked], moved: false };
+  };
+  const onEndMove = (e: React.PointerEvent) => {
+    const s = st.current;
+    const c = s.end;
+    if (!c || !("b" in c.orig)) return;
+    e.stopPropagation();
+    const p = toImg(e);
+    const dx = p.x - c.from.x;
+    const dy = p.y - c.from.y;
+    if (!c.moved && Math.hypot(dx, dy) < 2 * k()) return;
+    if (!c.moved) remember(s);
+    c.moved = true;
+    const o = c.orig;
+    const q = c.which === "b" ? o.b : o.a;
+    const next = { ...o, [c.which]: { x: q.x + dx, y: q.y + dy } } as Shape;
+    s.shapes = s.shapes.map((x, i) => (i === c.i ? next : x));
+    paint();
+    rerender();
+  };
+  const onEndUp = (e: React.PointerEvent) => {
+    const s = st.current;
+    if (!s.end) return;
+    e.stopPropagation();
+    if (s.end.moved) scheduleSave();
+    s.end = null;
+    rerender();
+  };
+
+  /** An edge handle of a pasted image in crop mode: drag it to crop. */
+  const onImgCropDown = (h: Edge) => (e: React.PointerEvent) => {
+    e.stopPropagation();
+    const s = st.current;
+    if (e.button !== 0 || s.imgCrop === null) return;
+    (e.currentTarget as Element).setPointerCapture(e.pointerId);
+    s.icrop = { h, from: toImg(e), orig: s.shapes[s.imgCrop], moved: false };
+  };
+  const onImgCropMove = (e: React.PointerEvent) => {
+    const s = st.current;
+    const c = s.icrop;
+    if (!c || s.imgCrop === null || c.orig.kind !== "image") return;
+    e.stopPropagation();
+    const p = toImg(e);
+    const dx = p.x - c.from.x;
+    const dy = p.y - c.from.y;
+    if (!c.moved && Math.hypot(dx, dy) < 2 * k()) return;
+    if (!c.moved) remember(s);
+    c.moved = true;
+    const next = cropImage(c.orig, c.h, dx, dy, k());
+    s.shapes = s.shapes.map((x, i) => (i === s.imgCrop ? next : x));
+    paint();
+    rerender();
+  };
+  const onImgCropUp = (e: React.PointerEvent) => {
+    const s = st.current;
+    if (!s.icrop) return;
+    e.stopPropagation();
+    if (s.icrop.moved) scheduleSave();
+    s.icrop = null;
+    rerender();
+  };
+
+  /**
+   * Ctrl+V: put an image on top of the screenshot (1.3), picked so it can be
+   * moved at once. It lands in the middle of the frame, at most 40 % of its
+   * width and 60 % of its height, never larger than the image itself.
+   */
+  const paste = async () => {
+    const s = st.current;
+    if (s.mode !== "edit" || !s.sel || s.busy) return;
+    const img = await getPaste();
+    if (!img || st.current.mode !== "edit" || !s.sel) return img?.bitmap.close();
+    const f = Math.min(1, (0.4 * s.sel.w) / img.w, (0.6 * s.sel.h) / img.h);
+    const w = img.w * f;
+    const h = img.h * f;
+    const a = { x: s.sel.x + (s.sel.w - w) / 2, y: s.sel.y + (s.sel.h - h) / 2 };
+    remember(s);
+    s.shapes = [...s.shapes, { kind: "image", color: "#15162b", a, w, h, src: img.bitmap, crop: { x: 0, y: 0, w: img.w, h: img.h } }];
+    s.picked = s.shapes.length - 1;
+    s.imgCrop = null;
+    s.hintGone = true;
+    paint();
+    rerender();
+    scheduleSave();
+  };
+
+  /** Double-click on a comment: type in it again. On a pasted image: crop it. */
   const onDouble = (e: React.MouseEvent) => {
     const s = st.current;
     if (s.mode !== "edit" || s.editing !== null) return;
     const r = canvasRef.current!.getBoundingClientRect();
     const kk = k();
     const i = hitShape(s.shapes, { x: (e.clientX - r.left) * kk, y: (e.clientY - r.top) * kk }, kk);
+    if (i >= 0 && s.shapes[i].kind === "image") {
+      s.picked = i;
+      s.imgCrop = i;
+      paint();
+      rerender();
+      return;
+    }
     if (i < 0 || (s.shapes[i].kind !== "callout" && s.shapes[i].kind !== "text")) return;
     s.picked = null;
     s.editing = i;
@@ -665,7 +820,15 @@ export function Overlay() {
         if (s.mode === "edit") done();
         else abort();
       } else if (s.mode !== "edit") return;
-      else if (key === "enter" || (e.ctrlKey && key === "c")) done();
+      else if (key === "enter" && s.imgCrop !== null) {
+        // Enter ends cropping a pasted image; the next Enter closes as before.
+        e.preventDefault();
+        s.imgCrop = null;
+        rerender();
+      } else if (e.ctrlKey && key === "v") {
+        e.preventDefault();
+        void paste();
+      } else if (key === "enter" || (e.ctrlKey && key === "c")) done();
       else if (e.ctrlKey && key === "z") undo();
       else if ((key === "delete" || key === "backspace") && s.picked !== null) {
         e.preventDefault();
@@ -776,13 +939,16 @@ export function Overlay() {
       {s.mode === "edit" &&
         selCss &&
         !s.tall &&
-        !s.reopened &&
+        (!s.reopened || s.canPaste) &&
         !s.hintGone &&
         !s.shapes.length &&
         !s.draft &&
         s.editing === null &&
         (() => {
-          // The wheel makes a long image: say so inside the frame, where the eye is.
+          // The wheel makes a long image, and Ctrl+V pastes one on top (1.3):
+          // say so inside the frame, where the eye is. A reopened screenshot
+          // cannot scroll, so it shows only the paste line.
+          const scroll = !s.reopened;
           const small = selCss.w < 280 || selCss.h < 150;
           const above = selCss.y > 70;
           const style: React.CSSProperties = !small
@@ -792,13 +958,20 @@ export function Overlay() {
               : { left: selCss.x + selCss.w / 2, top: selCss.y + selCss.h / 2, transform: "translate(-50%, -50%)" };
           return (
             <div className={`wheel-hint${small ? " small" : ""}`} style={style} aria-hidden>
-              <svg className="mouse" viewBox="0 0 28 40" width="28" height="40">
-                <rect x="1.5" y="1.5" width="25" height="37" rx="12.5" fill="none" stroke="currentColor" strokeWidth="2.5" />
-                <rect className="wheel" x="12" y="8" width="4" height="8" rx="2" fill="currentColor" />
-              </svg>
-              {!small && (
+              {scroll && (
+                <svg className="mouse" viewBox="0 0 28 40" width="28" height="40">
+                  <rect x="1.5" y="1.5" width="25" height="37" rx="12.5" fill="none" stroke="currentColor" strokeWidth="2.5" />
+                  <rect className="wheel" x="12" y="8" width="4" height="8" rx="2" fill="currentColor" />
+                </svg>
+              )}
+              {(!small || !scroll) && (
                 <div className="wheel-text">
-                  <b>{t.wheelScroll}</b> {t.wheelScrollRest}
+                  {scroll && (
+                    <>
+                      <b>{t.wheelScroll}</b> {t.wheelScrollRest}
+                    </>
+                  )}
+                  {s.canPaste && <span className={scroll ? "" : "only"}>{t.pasteHint}</span>}
                 </div>
               )}
             </div>
@@ -915,15 +1088,18 @@ export function Overlay() {
 
       {s.mode === "edit" &&
         s.picked !== null &&
-        s.shapes[s.picked]?.kind === "text" &&
+        (s.shapes[s.picked]?.kind === "text" || (s.shapes[s.picked]?.kind === "image" && s.imgCrop === null)) &&
         s.editing === null &&
         (() => {
-          const f = shapeFrame(s.shapes[s.picked], kk);
+          const sh = s.shapes[s.picked];
+          const f = shapeFrame(sh, kk);
+          // An image: the handle sits on its own corner.
+          const at = sh.kind === "image" ? { x: sh.a.x + sh.w, y: sh.a.y + sh.h } : { x: f.x + f.w, y: f.y + f.h };
           return (
             <div
               className="text-resize"
-              title={t.resizeText}
-              style={{ left: (f.x + f.w) / kk, top: (f.y + f.h) / kk }}
+              title={sh.kind === "image" ? t.resizeImage : t.resizeText}
+              style={{ left: at.x / kk, top: at.y / kk }}
               onPointerDown={onResizeDown}
               onPointerMove={onResizeMove}
               onPointerUp={onResizeUp}
@@ -933,14 +1109,88 @@ export function Overlay() {
 
       {s.mode === "edit" &&
         s.picked !== null &&
+        s.editing === null &&
+        !s.drag?.moved &&
+        (() => {
+          // Arrows and comments: a round handle on the tip moves only where it
+          // points; a plain arrow or line also gets one on its start.
+          const sh = s.shapes[s.picked];
+          if (!sh || !("b" in sh)) return null;
+          const ends: ("a" | "b")[] = sh.kind === "plainArrow" || sh.kind === "line" ? ["a", "b"] : ["b"];
+          return ends.map((which) => (
+            <div
+              key={which}
+              className={`end-h${s.end?.which === which ? " on" : ""}`}
+              title={which === "b" ? t.moveTip : t.moveStart}
+              style={{ left: sh[which].x / kk, top: sh[which].y / kk }}
+              onPointerDown={onEndDown(which)}
+              onPointerMove={onEndMove}
+              onPointerUp={onEndUp}
+            />
+          ));
+        })()}
+
+      {s.mode === "edit" &&
+        s.picked !== null &&
+        s.shapes[s.picked]?.kind === "image" &&
+        s.editing === null &&
+        !s.drag?.moved &&
+        (() => {
+          // A picked pasted image says how to crop it; in crop mode its edges
+          // get the same small handles as the frame (1.3).
+          const sh = s.shapes[s.picked] as Extract<Shape, { kind: "image" }>;
+          const x = sh.a.x / kk;
+          const y = sh.a.y / kk;
+          const w = sh.w / kk;
+          const h = sh.h / kk;
+          const cropping = s.imgCrop === s.picked;
+          const pos: Record<Edge, [number, number]> = {
+            nw: [x, y], n: [x + w / 2, y], ne: [x + w, y], e: [x + w, y + h / 2],
+            se: [x + w, y + h], s: [x + w / 2, y + h], sw: [x, y + h], w: [x, y + h / 2],
+          };
+          return (
+            <>
+              <div className="img-hint" style={{ left: x, top: y + h + 10 }}>
+                {cropping ? t.cropImageDone : t.cropImage}
+              </div>
+              {cropping &&
+                HANDLES.map((hd) => (
+                  <div
+                    key={hd}
+                    className={`crop-h${s.icrop?.h === hd ? " on" : ""}`}
+                    title={t.cropTitle}
+                    style={{ left: pos[hd][0], top: pos[hd][1], cursor: CURSOR[hd] }}
+                    onPointerDown={onImgCropDown(hd)}
+                    onPointerMove={onImgCropMove}
+                    onPointerUp={onImgCropUp}
+                  />
+                ))}
+            </>
+          );
+        })()}
+
+      {s.mode === "edit" &&
+        s.picked !== null &&
         s.shapes[s.picked] &&
         (() => {
-          const f = shapeFrame(s.shapes[s.picked], kk);
+          const sh = s.shapes[s.picked];
+          const f = shapeFrame(sh, kk);
+          // The x sits top-right; if an arrow end's handle is near, it moves to
+          // another corner, so a press meant for the tip never deletes.
+          const ends = "b" in sh ? [sh.a, sh.b] : [];
+          const near = (x: number, y: number) => ends.some((q) => Math.hypot(q.x / kk - x - 12, q.y / kk - y - 12) < 40);
+          const corners: [number, number][] = [
+            [(f.x + f.w) / kk - 12, f.y / kk - 12],
+            [f.x / kk - 12, f.y / kk - 12],
+            [(f.x + f.w) / kk - 12, (f.y + f.h) / kk - 12],
+            [f.x / kk - 12, (f.y + f.h) / kk - 12],
+          ];
+          const [xl, xt] = corners.find(([x, y]) => !near(x, y)) ?? corners[0];
           return (
             <button
               className="pick-x"
               title={t.deleteMark}
-              style={{ left: (f.x + f.w) / kk - 12, top: f.y / kk - 12 }}
+              style={{ left: xl, top: xt }}
               onPointerDown={(e) => e.stopPropagation()}
               onClick={deletePicked}
             >

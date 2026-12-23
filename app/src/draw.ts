@@ -1,6 +1,6 @@
 // Shapes and rendering. All coordinates are in image (physical) pixels.
 
-export type Tool = "highlight" | "pen" | "line" | "arrow" | "callout" | "text";
+export type Tool = "highlight" | "pen" | "line" | "arrow" | "plainArrow" | "callout" | "text";
 export type Pt = { x: number; y: number };
 export type Rect = { x: number; y: number; w: number; h: number };
 
@@ -8,6 +8,14 @@ export type Shape =
   | { kind: "highlight" | "pen"; color: string; pts: Pt[] }
   | { kind: "line"; color: string; a: Pt; b: Pt }
   | { kind: "arrow"; color: string; a: Pt; b: Pt; n: number }
+  /** An arrow without a number (1.3): it does not count in 1, 2, 3. */
+  | { kind: "plainArrow"; color: string; a: Pt; b: Pt }
+  /**
+   * A pasted image (1.3, Ctrl+V): `crop` of `src` (source pixels) drawn in the
+   * box at `a`, `w` x `h`. A thin ink edge sets it apart from the screenshot.
+   * `color` is unused; it is there so every marking has one.
+   */
+  | { kind: "image"; color: string; a: Pt; w: number; h: number; src: ImageBitmap; crop: Rect }
   /** A comment box at `a`, with an arrow to `b` if `b` is away from the box. */
   | { kind: "callout"; color: string; a: Pt; b: Pt; text: string }
   /** A text box with its top-left corner at `a`; `size` is the font size in image pixels. */
@@ -167,10 +175,9 @@ function badge(ctx: CanvasRenderingContext2D, p: Pt, n: number, color: string, s
   ctx.arc(p.x, p.y, r, 0, Math.PI * 2);
   ctx.fill();
   ctx.restore();
-  ctx.lineWidth = 2.5 * s;
-  ctx.strokeStyle = "#fff";
-  ctx.stroke();
-  ctx.fillStyle = "#fff";
+  // No white outline (Henning 2026.12.21); the shadow keeps the circle apart
+  // from a background of the same colour. Ink on gold, where white is faint.
+  ctx.fillStyle = textInk(color);
   ctx.font = `700 ${SIZE.font * s}px "Inter", "Segoe UI", system-ui, sans-serif`;
   ctx.textAlign = "center";
   ctx.textBaseline = "middle";
@@ -267,6 +274,15 @@ export function drawShape(ctx: CanvasRenderingContext2D, sh: Shape, s: number, e
       badge(ctx, sh.a, sh.n, sh.color, s);
       break;
     }
+    case "plainArrow":
+      if (Math.hypot(sh.b.x - sh.a.x, sh.b.y - sh.a.y) > 4 * s) arrow(ctx, sh.a, sh.b, sh.color, s, 0);
+      break;
+    case "image":
+      ctx.drawImage(sh.src, sh.crop.x, sh.crop.y, sh.crop.w, sh.crop.h, sh.a.x, sh.a.y, sh.w, sh.h);
+      ctx.strokeStyle = "#15162b"; // ink
+      ctx.lineWidth = 1.5 * s;
+      ctx.strokeRect(sh.a.x, sh.a.y, sh.w, sh.h);
+      break;
     case "callout":
       callout(ctx, sh, s, editing);
       break;
@@ -287,6 +303,7 @@ export const DIM = { picking: 0.3, framed: 0.5 };
 /** The points that define a marking, for hit tests and its frame. */
 function keyPoints(sh: Shape, s: number): Pt[] {
   if ("pts" in sh) return sh.pts;
+  if (sh.kind === "image") return [sh.a, { x: sh.a.x + sh.w, y: sh.a.y + sh.h }];
   if (sh.kind === "text") {
     const { box } = textLayout(sh.text, sh.a, sh.size);
     return [{ x: box.x, y: box.y }, { x: box.x + box.w, y: box.y + box.h }];
@@ -302,7 +319,7 @@ function keyPoints(sh: Shape, s: number): Pt[] {
 function reach(sh: Shape, s: number): number {
   if (sh.kind === "highlight") return (SIZE.highlight / 2 + 4) * s;
   if (sh.kind === "arrow") return (SIZE.badge + 4) * s;
-  if (sh.kind === "text") return 4 * s;
+  if (sh.kind === "text" || sh.kind === "image") return 4 * s;
   return 10 * s;
 }
 
@@ -319,6 +336,10 @@ export function hitShape(shapes: Shape[], p: Pt, s: number): number {
   for (let i = shapes.length - 1; i >= 0; i--) {
     const sh = shapes[i];
     const r = reach(sh, s);
+    if (sh.kind === "image") {
+      if (inside({ x: sh.a.x - r, y: sh.a.y - r, w: sh.w + 2 * r, h: sh.h + 2 * r }, p)) return i;
+      continue;
+    }
     if (sh.kind === "text") {
       const { box } = textLayout(sh.text, sh.a, sh.size);
       if (inside({ x: box.x - r, y: box.y - r, w: box.w + 2 * r, h: box.h + 2 * r }, p)) return i;
@@ -346,9 +367,11 @@ export function moveShape(sh: Shape, dx: number, dy: number): Shape {
       return { ...sh, pts: sh.pts.map(m) };
     case "line":
     case "arrow":
+    case "plainArrow":
     case "callout":
       return { ...sh, a: m(sh.a), b: m(sh.b) };
     case "text":
+    case "image":
       return { ...sh, a: m(sh.a) };
   }
 }
@@ -374,6 +397,56 @@ export function resizeText(sh: Extract<Shape, { kind: "text" }>, dx: number, s: 
   const w = textLayout(sh.text, sh.a, sh.size).box.w;
   const size = (sh.size * Math.max(w + dx, 1)) / w;
   return { ...sh, size: Math.min(Math.max(size, TEXT.minSize * s), TEXT.maxSize * s) };
+}
+
+type Img = Extract<Shape, { kind: "image" }>;
+
+/** A pasted image is never made smaller than this on screen, CSS pixels. */
+const MIN_IMAGE = 24;
+
+/**
+ * A pasted image resized from its bottom-right corner: the top-left stays and
+ * the proportions are kept, so the picture is never stretched.
+ */
+export function resizeImage(sh: Img, dx: number, s: number): Img {
+  const w = Math.max(sh.w + dx, MIN_IMAGE * s);
+  return { ...sh, w, h: (sh.h * w) / sh.w };
+}
+
+/** Edges of a pasted image a crop handle moves: n, s, e, w and the corners. */
+export type Edge = "nw" | "n" | "ne" | "e" | "se" | "s" | "sw" | "w";
+
+/**
+ * A pasted image cropped by dragging `edge` by dx, dy (image pixels): the box
+ * and the part of the source it shows shrink or grow together, at the same
+ * scale, so the picture never stretches. It can grow back out to the source's
+ * own edges, never beyond them.
+ */
+export function cropImage(sh: Img, edge: Edge, dx: number, dy: number, s: number): Img {
+  const kx = sh.crop.w / sh.w; // source pixels per image pixel
+  const ky = sh.crop.h / sh.h;
+  const min = MIN_IMAGE * s;
+  let x1 = sh.a.x;
+  let y1 = sh.a.y;
+  let x2 = sh.a.x + sh.w;
+  let y2 = sh.a.y + sh.h;
+  // Where the source's own edges would land in image pixels.
+  const L = sh.a.x - sh.crop.x / kx;
+  const T = sh.a.y - sh.crop.y / ky;
+  const R = L + sh.src.width / kx;
+  const B = T + sh.src.height / ky;
+  const lim = (v: number, lo: number, hi: number) => Math.min(Math.max(v, lo), hi);
+  if (edge.includes("w")) x1 = lim(x1 + dx, L, x2 - min);
+  if (edge.includes("e")) x2 = lim(x2 + dx, x1 + min, R);
+  if (edge.includes("n")) y1 = lim(y1 + dy, T, y2 - min);
+  if (edge.includes("s")) y2 = lim(y2 + dy, y1 + min, B);
+  return {
+    ...sh,
+    a: { x: x1, y: y1 },
+    w: x2 - x1,
+    h: y2 - y1,
+    crop: { x: (x1 - L) * kx, y: (y1 - T) * ky, w: (x2 - x1) * kx, h: (y2 - y1) * ky },
+  };
 }
 
 export function renumber(shapes: Shape[]): Shape[] {

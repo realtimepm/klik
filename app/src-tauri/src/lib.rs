@@ -35,6 +35,70 @@ const FEEDBACK_URL: &str = "https://github.com/HenningKristensenDK/klik/issues/n
 #[derive(Default)]
 struct Shot(Mutex<Option<(u32, u32, Vec<u8>)>>);
 
+/// What the clipboard held when the hotkey was pressed, before Klik put the new
+/// screenshot there: `Ctrl+V` in the editor pastes it on top (1.3). None when
+/// it held no image.
+#[derive(Default)]
+struct Paste(Mutex<Option<(u32, u32, Vec<u8>)>>);
+
+/// Windows' clipboard sequence number right after Klik's own last write, so a
+/// paste can tell whether something else was copied since. 0 = none yet.
+static KLIK_CLIP_SEQ: AtomicU32 = AtomicU32::new(0);
+
+#[cfg(windows)]
+fn clip_seq() -> u32 {
+    unsafe { windows::Win32::System::DataExchange::GetClipboardSequenceNumber() }
+}
+#[cfg(not(windows))]
+fn clip_seq() -> u32 {
+    0
+}
+
+/// The image on the clipboard now, if any.
+fn clipboard_image() -> Option<(u32, u32, Vec<u8>)> {
+    let img = arboard::Clipboard::new().ok()?.get_image().ok()?;
+    Some((img.width as u32, img.height as u32, img.bytes.into_owned()))
+}
+
+/// Which image `Ctrl+V` pastes: what was copied after Klik's own last write if
+/// something was, otherwise what the clipboard held before this screenshot.
+fn paste_source(klik_wrote: bool, changed_since: bool) -> PasteFrom {
+    if klik_wrote && !changed_since {
+        PasteFrom::BeforeCapture
+    } else {
+        PasteFrom::ClipboardNow
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum PasteFrom {
+    BeforeCapture,
+    ClipboardNow,
+}
+
+/// The image `Ctrl+V` puts on top of the screenshot (same format as `get_shot`).
+#[tauri::command(async)]
+fn get_paste(paste: tauri::State<'_, Paste>) -> Result<Response, String> {
+    let seq = KLIK_CLIP_SEQ.load(Ordering::SeqCst);
+    let from = paste_source(seq != 0, clip_seq() != seq);
+    let img = match from {
+        PasteFrom::BeforeCapture => paste.0.lock().unwrap().clone(),
+        PasteFrom::ClipboardNow => clipboard_image(),
+    };
+    let (w, h, px) = img.ok_or("no image to paste")?;
+    Ok(Response::new(shot_bytes(w, h, &px)))
+}
+
+/// Whether `Ctrl+V` has an image to paste, so the editor can say so.
+#[tauri::command(async)]
+fn paste_available(paste: tauri::State<'_, Paste>) -> bool {
+    let seq = KLIK_CLIP_SEQ.load(Ordering::SeqCst);
+    match paste_source(seq != 0, clip_seq() != seq) {
+        PasteFrom::BeforeCapture => paste.0.lock().unwrap().is_some(),
+        PasteFrom::ClipboardNow => clipboard_image().is_some(),
+    }
+}
+
 /// The screen behind a screenshot reopened in tall mode (larger than the
 /// screen), so the editor shows it under the navy dim instead of solid Ink.
 #[derive(Default)]
@@ -138,6 +202,14 @@ fn capture(app: &AppHandle) -> Result<(), String> {
     let (x, y) = (mon.x().map_err(err)?, mon.y().map_err(err)?);
 
     *app.state::<Shot>().0.lock().unwrap() = Some((w, h, img.into_raw()));
+    // Keep what the clipboard holds now: the new screenshot replaces it once
+    // an area is framed, and Ctrl+V in the editor should paste the old one.
+    // Read off this thread so the screen freezes without delay.
+    KLIK_CLIP_SEQ.store(0, Ordering::SeqCst);
+    let handle = app.clone();
+    std::thread::spawn(move || {
+        *handle.state::<Paste>().0.lock().unwrap() = clipboard_image();
+    });
     app.state::<CurrentFile>().0.lock().unwrap().take();
     app.state::<Editing>().0.lock().unwrap().take();
 
@@ -242,6 +314,10 @@ fn edit_capture(app: AppHandle, name: String) -> Result<(), String> {
     };
 
     *app.state::<Shot>().0.lock().unwrap() = Some(shot);
+    // As on a capture: Ctrl+V pastes what the clipboard holds now, also after
+    // the first change has put this screenshot on the clipboard.
+    KLIK_CLIP_SEQ.store(0, Ordering::SeqCst);
+    *app.state::<Paste>().0.lock().unwrap() = clipboard_image();
     *app.state::<CurrentFile>().0.lock().unwrap() = Some(path.clone());
     *app.state::<Editing>().0.lock().unwrap() = Some((path, bytes));
 
@@ -649,6 +725,7 @@ fn save_copy(app: AppHandle, request: Request<'_>) -> Result<String, String> {
         bytes: std::borrow::Cow::Borrowed(px),
     })
     .map_err(err)?;
+    KLIK_CLIP_SEQ.store(clip_seq(), Ordering::SeqCst);
 
     let path = match current.as_ref() {
         Some(p) => p.clone(),
@@ -802,24 +879,6 @@ mod taskbar {
         // Windows shows the prompt; the answer is read back with `state`.
         let _ = TaskbarManager::GetDefault()?.RequestPinCurrentAppAsync()?;
         Ok(())
-    }
-}
-
-/// The marker that the welcome (the gallery once, with the pin line) has been
-/// shown: `%APPDATA%\dk.rtpm.klik\welcomed`, Tauri's app data folder.
-fn welcome_marker() -> Option<PathBuf> {
-    let base = std::env::var_os("APPDATA")?;
-    Some(PathBuf::from(base).join(APP_ID).join("welcomed"))
-}
-
-/// The very first start after installing opens the gallery instead of a
-/// screenshot, so a new user sees where screenshots go and can pin Klik.
-/// Starts at login (`Quiet`) and explicit `--shot` stay as they are.
-fn with_welcome(first: Launch, plain_start: bool, welcomed: bool) -> Launch {
-    if !SHOW_STUDIO && first == Launch::Shot && plain_start && !welcomed {
-        Launch::Studio
-    } else {
-        first
     }
 }
 
@@ -1029,8 +1088,10 @@ fn studio_capture(app: AppHandle, window: WebviewWindow) -> Result<(), String> {
 }
 
 /// What a start of `klik.exe` asks for: `--shot` a screenshot, `--background`
-/// nothing (start at login), anything else Klik Studio, or a screenshot while
-/// Studio is hidden (one click on the Klik icon = one screenshot).
+/// nothing (start at login), anything else the gallery (Klik Studio's window).
+/// From 1.2.2 a click on the Klik icon (taskbar, Start menu) opens the gallery:
+/// the hotkey takes screenshots, and the taskbar had no other way into the
+/// gallery (Henning's Windows test 2026.11.30).
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Launch {
     Shot,
@@ -1043,10 +1104,8 @@ fn launch_kind<S: AsRef<str>>(args: &[S]) -> Launch {
         Launch::Shot
     } else if args.iter().any(|a| a.as_ref() == "--background") {
         Launch::Quiet
-    } else if SHOW_STUDIO || args.iter().any(|a| a.as_ref() == "--studio") {
-        Launch::Studio
     } else {
-        Launch::Shot
+        Launch::Studio
     }
 }
 
@@ -1159,13 +1218,14 @@ fn package_start() -> (bool, bool) {
     .unwrap_or((false, false))
 }
 
-/// What the first start does, from its arguments, the welcome marker and
-/// whether Windows started it at login (the MSIX startup task).
-fn first_launch<S: AsRef<str>>(args: &[S], welcomed: bool, at_login: bool) -> Launch {
+/// What the first start does, from its arguments and whether Windows started
+/// it at login (the MSIX startup task). Every plain start opens the gallery,
+/// so the one-time welcome of 1.2.0 (and its marker file) is no longer needed.
+fn first_launch<S: AsRef<str>>(args: &[S], at_login: bool) -> Launch {
     if at_login {
         Launch::Quiet
     } else {
-        with_welcome(launch_kind(args), args.len() <= 1, welcomed)
+        launch_kind(args)
     }
 }
 
@@ -1182,41 +1242,35 @@ mod studio_tests {
     use super::*;
 
     #[test]
+    fn paste_takes_the_image_from_before_the_screenshot() {
+        // Klik framed the area and copied it; nothing copied since: the image
+        // that was on the clipboard before the hotkey.
+        assert_eq!(paste_source(true, false), PasteFrom::BeforeCapture);
+        // Something else was copied after Klik's copy: that.
+        assert_eq!(paste_source(true, true), PasteFrom::ClipboardNow);
+        // Klik has not copied anything yet (a reopened screenshot): the clipboard.
+        assert_eq!(paste_source(false, true), PasteFrom::ClipboardNow);
+        assert_eq!(paste_source(false, false), PasteFrom::ClipboardNow);
+    }
+
+    #[test]
     fn launch_args_pick_shot_studio_or_quiet() {
-        let plain = if SHOW_STUDIO { Launch::Studio } else { Launch::Shot };
-        assert_eq!(launch_kind(&["klik.exe"]), plain);
+        // A click on the Klik icon: the gallery (1.2.2).
+        assert_eq!(launch_kind(&["klik.exe"]), Launch::Studio);
         assert_eq!(launch_kind(&["klik.exe", "--studio"]), Launch::Studio);
         assert_eq!(launch_kind(&["klik.exe", "--shot"]), Launch::Shot);
         assert_eq!(launch_kind(&["klik.exe", "--background"]), Launch::Quiet);
     }
 
     #[test]
-    fn first_plain_start_opens_the_gallery_once() {
-        if SHOW_STUDIO {
-            return;
-        }
-        // Installer or Start menu, never welcomed: the gallery.
-        assert_eq!(with_welcome(Launch::Shot, true, false), Launch::Studio);
-        // Welcomed before: a screenshot, as always.
-        assert_eq!(with_welcome(Launch::Shot, true, true), Launch::Shot);
-        // An explicit --shot or a start at login is never turned into the gallery.
-        assert_eq!(with_welcome(Launch::Shot, false, false), Launch::Shot);
-        assert_eq!(with_welcome(Launch::Quiet, false, false), Launch::Quiet);
-    }
-
-    #[test]
     fn msix_start_at_login_stays_quiet() {
         // The MSIX startup task starts klik.exe with no arguments: never a
-        // screenshot or the gallery, even before the first welcome.
-        assert_eq!(first_launch(&["klik.exe"], false, true), Launch::Quiet);
-        assert_eq!(first_launch(&["klik.exe"], true, true), Launch::Quiet);
-        // A click on the Start menu entry behaves as before.
-        let plain = if SHOW_STUDIO { Launch::Studio } else { Launch::Shot };
-        assert_eq!(first_launch(&["klik.exe"], true, false), plain);
-        assert_eq!(first_launch(&["klik.exe", "--background"], false, false), Launch::Quiet);
-        if !SHOW_STUDIO {
-            assert_eq!(first_launch(&["klik.exe"], false, false), Launch::Studio);
-        }
+        // screenshot or the gallery.
+        assert_eq!(first_launch(&["klik.exe"], true), Launch::Quiet);
+        // A click on the Klik icon in the Start menu or taskbar: the gallery.
+        assert_eq!(first_launch(&["klik.exe"], false), Launch::Studio);
+        assert_eq!(first_launch(&["klik.exe", "--shot"], false), Launch::Shot);
+        assert_eq!(first_launch(&["klik.exe", "--background"], false), Launch::Quiet);
     }
 
     #[test]
@@ -1386,23 +1440,14 @@ pub fn run() {
     #[cfg(not(windows))]
     let (packaged, at_login) = (false, false);
     PACKAGED.store(packaged, Ordering::SeqCst);
-    let marker = welcome_marker();
-    let welcomed = marker.as_ref().map_or(true, |m| m.exists());
-    let first = first_launch(&args, welcomed, at_login);
-    if !welcomed {
-        if let Some(m) = &marker {
-            if let Some(dir) = m.parent() {
-                let _ = std::fs::create_dir_all(dir);
-            }
-            let _ = std::fs::write(m, b"");
-        }
-    }
+    let first = first_launch(&args, at_login);
     CAPTURE_ON_READY.store(first == Launch::Shot, Ordering::SeqCst);
     #[cfg(windows)]
     set_app_id();
 
     tauri::Builder::default()
-        // A second launch asks the running Klik for a screenshot or Studio.
+        // A second launch (a click on the pinned icon while Klik runs) asks the
+        // running Klik for the gallery, or a screenshot with --shot.
         .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| match launch_kind(&args) {
             Launch::Shot => capture_async(app),
             Launch::Studio => open_studio(app),
@@ -1427,6 +1472,7 @@ pub fn run() {
         )
         .manage(Shot::default())
         .manage(Behind::default())
+        .manage(Paste::default())
         .manage(Hotkey::default())
         .manage(CurrentFile::default())
         .manage(Editing::default())
@@ -1434,6 +1480,8 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_shot,
             get_behind,
+            get_paste,
+            paste_available,
             show_overlay,
             save_copy,
             close,
