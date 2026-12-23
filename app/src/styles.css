@@ -70,7 +70,7 @@ html, body, #root { margin: 0; height: 100%; overflow: hidden; background: #000;
 .ver { font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
 
 .size {
-  padding: 3px 8px; border-radius: 6px; font-size: 12px; font-weight: 500;
+  padding: 3px 8px; border-radius: 6px; font-size: 12px; font-weight: 500; white-space: nowrap;
   font-variant-numeric: tabular-nums; color: var(--navy); pointer-events: none;
 }
 
@@ -178,6 +178,31 @@ html, body, #root { margin: 0; height: 100%; overflow: hidden; background: #000;
   background: #fff; border: 2px solid var(--indigo); box-shadow: 0 1px 3px rgba(7, 4, 116, 0.35);
 }
 .crop-h:hover::after, .crop-h.on::after { background: var(--indigo); }
+
+/* Your screenshots beside the open editor (1.3.1). Width: PANEL_W in GalleryPanel.tsx. */
+.panel {
+  position: fixed; top: 0; bottom: 0; width: 248px; z-index: 5; display: flex; flex-direction: column;
+  background: var(--surface); color: var(--text); box-shadow: 0 0 24px rgba(7, 4, 116, 0.35);
+}
+.panel.right { right: 0; border-left: 1px solid var(--border); }
+.panel.left { left: 0; border-right: 1px solid var(--border); }
+.panel header { display: flex; align-items: center; justify-content: space-between; padding: 10px 8px 0 16px; font-size: 14px; }
+.panel button { border: 0; background: none; cursor: pointer; font: inherit; color: var(--text); }
+.panel p { margin: 0; padding: 2px 16px 12px; font-size: 12px; color: var(--text-2); }
+.panel-list { flex: 1; overflow-y: auto; padding: 0 16px 12px; display: flex; flex-direction: column; gap: 10px; }
+.panel-list p { padding: 0; }
+.panel .panel-cell {
+  flex: none; height: 126px; padding: 0; overflow: hidden; border: 1px solid var(--border); border-radius: var(--radius-btn);
+  background: #f7f7fb; cursor: grab; touch-action: none;
+}
+.panel .panel-cell:hover, .panel .panel-cell:focus-visible { border-color: var(--indigo); outline: 1px solid var(--indigo); }
+.panel-cell img { width: 100%; height: 100%; object-fit: cover; object-position: top left; display: block; pointer-events: none; }
+.panel .panel-all { padding: 14px 16px; border-top: 1px solid var(--border); font-weight: 600; font-size: 13px; color: var(--indigo); }
+.panel .panel-all:hover { background: var(--indigo-050); }
+.panel-carry {
+  position: fixed; z-index: 6; max-width: 200px; max-height: 150px; transform: translate(-50%, -50%); pointer-events: none;
+  opacity: 0.9; border: 2px solid var(--indigo); border-radius: 4px; box-shadow: 0 8px 24px rgba(7, 4, 116, 0.4);
+}
 
 @keyframes fade { from { opacity: 0; } }
 @keyframes pop { from { opacity: 0; transform: translateX(-50%) translateY(6px) scale(0.98); } }
